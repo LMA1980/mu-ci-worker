@@ -25,6 +25,7 @@ fn make_test_config(ws_url: String, node_id: &str) -> (WorkerConfig, tempfile::T
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
     (config, temp_workspace)
 }

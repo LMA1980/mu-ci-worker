@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mu_ci_ipc::{
     NetworkEgressMode as IpcNetworkEgressMode, SandboxBackendKind as IpcBackendKind,
@@ -14,47 +14,109 @@ use mu_ci_ipc::{
 };
 use mu_ci_isolation::prelude::*;
 use mu_ci_isolation::{
-    DesiredProfileConfig, DesiredSecurityFile, EffectiveSandboxPolicy, HostCeilingConfig,
-    IsolationBackend, IsolationError, KernelSandbox, NetworkEgressMode as MuNetworkEgressMode,
-    SandboxBackendKind as MuBackendKind, SandboxExecutionPlan, TaskSandboxConfig,
-    MAX_K3_MEMLOCK_KB,
+    normalize_clean_path, resolve_canonical_or_ancestor, DesiredProfileConfig, DesiredSecurityFile,
+    EffectiveSandboxPolicy, HostCeilingConfig, IsolationBackend, IsolationError, KernelSandbox,
+    NetworkEgressMode as MuNetworkEgressMode, SandboxBackendKind as MuBackendKind,
+    SandboxExecutionPlan, TaskSandboxConfig, MAX_K3_MEMLOCK_KB,
 };
 use tracing::error;
 
-/// Construct a safe default operator host ceiling when `/etc/mu-ci-isolation/ceiling.yml`
-/// (or legacy `/etc/mu-isolation/ceiling.yml`) is not provisioned.
+const LEGACY_STATE_ROOT: &str = "/var/lib/action-runner";
+const CANONICAL_STATE_ROOT: &str = "/var/lib/mu-ci-worker";
+
+const RUNTIME_READ_PATHS: &[&str] = &[
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/etc/ld.so.cache",
+    "/etc/alternatives",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/passwd",
+    "/etc/group",
+    "/dev",
+    "/proc",
+    "/sys/devices/system/cpu",
+];
+
+/// Returns the calling process's current hard `RLIMIT_MEMLOCK` ceiling in KiB on Linux, if bounded.
+#[must_use]
+pub fn current_hard_memlock_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes to a valid stack-allocated `libc::rlimit`.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rlim) };
+        if rc == 0 && rlim.rlim_max != libc::RLIM_INFINITY && rlim.rlim_max > 0 {
+            return Some((rlim.rlim_max as u64 / 1024).max(1));
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Construct a safe default operator host ceiling ONLY for tests or explicit `MU_CI_WORKER_ALLOW_DEFAULT_CEILING=true` overrides.
 pub fn default_host_ceiling(node_id: &str, arch: &str) -> HostCeilingConfig {
+    let mut allowed_write_prefixes = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from(CANONICAL_STATE_ROOT),
+        PathBuf::from(LEGACY_STATE_ROOT),
+        std::env::temp_dir(),
+    ];
+    let mut allowed_exec_prefixes = vec![
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt"),
+        PathBuf::from(CANONICAL_STATE_ROOT),
+        PathBuf::from(LEGACY_STATE_ROOT),
+        std::env::temp_dir(),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home.trim());
+        if home_path.is_absolute() {
+            allowed_write_prefixes.push(home_path.join(".cargo"));
+            allowed_write_prefixes.push(home_path.join(".cache"));
+            allowed_exec_prefixes.push(home_path.join(".cargo"));
+            allowed_exec_prefixes.push(home_path.join(".rustup"));
+            allowed_exec_prefixes.push(home_path.join(".local"));
+        }
+    }
+
     HostCeilingConfig {
         node_id: node_id.to_string(),
         arch: arch.to_string(),
         allowed_backends: vec![MuBackendKind::Kernel, MuBackendKind::Hypervisor],
         allowed_read_prefixes: vec![PathBuf::from("/")],
-        allowed_write_prefixes: vec![
-            PathBuf::from("/tmp"),
-            PathBuf::from("/var/lib/mu-ci-worker"),
-            PathBuf::from("/var/lib/action-runner"),
-            std::env::temp_dir(),
-        ],
-        allowed_exec_prefixes: vec![
-            PathBuf::from("/bin"),
-            PathBuf::from("/usr/bin"),
-            PathBuf::from("/usr/local/bin"),
-            PathBuf::from("/opt"),
-            PathBuf::from("/var/lib/mu-ci-worker"),
-            PathBuf::from("/var/lib/action-runner"),
-            std::env::temp_dir(),
-        ],
+        allowed_write_prefixes,
+        allowed_exec_prefixes,
         allowed_egress_cidrs: vec!["0.0.0.0/0".to_string()],
         max_memlock_kb: MAX_K3_MEMLOCK_KB,
         max_cpu_cores: 16,
         max_memory_mb: 32768,
         max_pids: 32768,
         allow_spacemit_ai_thread: true,
+        allowed_selinux_contexts: Vec::new(),
+        require_selinux: false,
+        require_apparmor: false,
+        allowed_bind_tcp_ports: Vec::new(),
+        allowed_connect_tcp_ports: Vec::new(),
     }
 }
 
 /// Construct a default repository desired security profile from host ceiling when `.actionrunner/security.yml` is absent.
 pub fn default_security_file_from_ceiling(ceiling: &HostCeilingConfig) -> DesiredSecurityFile {
+    let mut memlock_kb = ceiling.max_memlock_kb.min(MAX_K3_MEMLOCK_KB).min(65_536);
+    if let Some(hard_kb) = current_hard_memlock_kb() {
+        memlock_kb = memlock_kb.min(hard_kb);
+    }
+
     let mut profiles = BTreeMap::new();
     profiles.insert(
         "default".to_string(),
@@ -68,16 +130,160 @@ pub fn default_security_file_from_ceiling(ceiling: &HostCeilingConfig) -> Desire
             write_paths: ceiling.allowed_write_prefixes.clone(),
             exec_paths: ceiling.allowed_exec_prefixes.clone(),
             network_egress_cidrs: ceiling.allowed_egress_cidrs.clone(),
-            memlock_limit_kb: ceiling.max_memlock_kb.min(MAX_K3_MEMLOCK_KB),
+            memlock_limit_kb: memlock_kb.max(1),
             max_pids: ceiling.max_pids,
             max_memory_mb: Some(ceiling.max_memory_mb),
             cpu_affinity_mask: None,
             require_set_ai_thread: false,
+            bind_tcp_ports: Vec::new(),
+            connect_tcp_ports: Vec::new(),
+            selinux_exec_context: None,
         },
     );
     DesiredSecurityFile {
         default_profile: "default".to_string(),
         profiles,
+    }
+}
+
+fn is_ssh_path(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".ssh")
+}
+
+fn path_matches_prefixes(path: &Path, prefixes: &[PathBuf]) -> bool {
+    let Some(clean) = normalize_clean_path(path) else {
+        return false;
+    };
+    let resolved = resolve_canonical_or_ancestor(&clean).unwrap_or(clean);
+    prefixes.iter().any(|prefix| {
+        let Some(clean_p) = normalize_clean_path(prefix) else {
+            return false;
+        };
+        let resolved_p = resolve_canonical_or_ancestor(&clean_p).unwrap_or(clean_p);
+        resolved.starts_with(&resolved_p)
+    })
+}
+
+fn active_state_root(workspace_dir: Option<&Path>, stage_dir: &Path) -> Option<PathBuf> {
+    if let Some(ws) = workspace_dir {
+        if ws.file_name().and_then(|n| n.to_str()) == Some("workspace") {
+            if let Some(parent) = ws.parent() {
+                if parent.is_absolute() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        if ws.is_absolute() {
+            return Some(ws.to_path_buf());
+        }
+    }
+    if stage_dir.starts_with(CANONICAL_STATE_ROOT) {
+        return Some(PathBuf::from(CANONICAL_STATE_ROOT));
+    }
+    if stage_dir.starts_with(LEGACY_STATE_ROOT) {
+        return Some(PathBuf::from(LEGACY_STATE_ROOT));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn translate_state_path(
+    path: &Path,
+    active_state: Option<&Path>,
+    allowed_prefixes: &[PathBuf],
+) -> PathBuf {
+    if path_matches_prefixes(path, allowed_prefixes) {
+        return path.to_path_buf();
+    }
+
+    let mut candidates = Vec::new();
+    for known_root in [LEGACY_STATE_ROOT, CANONICAL_STATE_ROOT] {
+        if let Ok(rel) = path.strip_prefix(known_root) {
+            if let Some(state) = active_state {
+                candidates.push(state.join(rel));
+            }
+            let alt = if known_root == LEGACY_STATE_ROOT {
+                Path::new(CANONICAL_STATE_ROOT)
+            } else {
+                Path::new(LEGACY_STATE_ROOT)
+            };
+            candidates.push(alt.join(rel));
+        }
+    }
+
+    for cand in candidates {
+        if path_matches_prefixes(&cand, allowed_prefixes) {
+            return cand;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn resolve_relative_stage_path(raw: &str, stage_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        normalize_clean_path(&stage_dir.join(p))
+    }
+}
+
+fn resolve_exec_spec_entry(raw: &str, stage_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return Some(PathBuf::from(trimmed));
+    }
+    if trimmed.contains('/') {
+        return resolve_relative_stage_path(trimmed, stage_dir);
+    }
+    // Bare binary name (e.g. "cargo", "git"): resolve on PATH if present.
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return normalize_clean_path(&candidate).or(Some(candidate));
+        }
+    }
+    None
+}
+
+fn is_broad_state_root(path: &Path, active_state: Option<&Path>) -> bool {
+    let clean = normalize_clean_path(path).unwrap_or_else(|| path.to_path_buf());
+    if clean == Path::new(LEGACY_STATE_ROOT) || clean == Path::new(CANONICAL_STATE_ROOT) {
+        return true;
+    }
+    if let Some(state) = active_state {
+        if let Some(clean_state) = normalize_clean_path(state) {
+            if clean == clean_state {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn push_unique_clean(vec: &mut Vec<PathBuf>, path: PathBuf) {
+    let clean = normalize_clean_path(&path).unwrap_or(path);
+    if !vec.iter().any(|existing| existing == &clean) {
+        vec.push(clean);
     }
 }
 
@@ -118,6 +324,11 @@ pub fn constraint_spec_to_task_config(spec: &SandboxConstraintSpec) -> TaskSandb
         } else {
             None
         },
+        deny_all_writes: false,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        selinux_exec_context: None,
+        strict_write_paths: None,
     }
 }
 
@@ -128,6 +339,8 @@ pub struct WorkerSandboxRunner {
     pub arch: String,
     pub ceiling_path: PathBuf,
     pub proc_ai_thread_path: PathBuf,
+    pub allow_default_ceiling: bool,
+    pub workspace_dir: Option<PathBuf>,
 }
 
 /// Resolve the Layer 1 host ceiling path using the precedence:
@@ -175,11 +388,21 @@ impl WorkerSandboxRunner {
             Path::new("/etc/mu-isolation/ceiling.yml"),
         );
 
+        let allow_default_ceiling = get_env("MU_CI_WORKER_ALLOW_DEFAULT_CEILING")
+            .or_else(|| get_env("ACTION_RUNNER_ALLOW_DEFAULT_CEILING"))
+            .map(|v| {
+                let t = v.trim();
+                t.eq_ignore_ascii_case("true") || t == "1"
+            })
+            .unwrap_or(false);
+
         Self {
             node_id,
             arch,
             ceiling_path,
             proc_ai_thread_path: PathBuf::from(mu_ci_isolation::DEFAULT_SET_AI_THREAD_PATH),
+            allow_default_ceiling,
+            workspace_dir: None,
         }
     }
 
@@ -195,15 +418,40 @@ impl WorkerSandboxRunner {
             arch,
             ceiling_path,
             proc_ai_thread_path,
+            allow_default_ceiling: false,
+            workspace_dir: None,
         }
     }
 
-    /// Load the host operator ceiling from disk or use the default safe ceiling.
+    /// Explicitly permit falling back to `default_host_ceiling` when no `ceiling.yml` exists
+    /// (intended for tests or explicit `MU_CI_WORKER_ALLOW_DEFAULT_CEILING=true` overrides).
+    #[must_use]
+    pub fn with_allow_default_ceiling(mut self, allow: bool) -> Self {
+        self.allow_default_ceiling = allow;
+        self
+    }
+
+    /// Attach the worker's configured workspace directory for `$HOME` / state path translation.
+    #[must_use]
+    pub fn with_workspace_dir(mut self, workspace_dir: PathBuf) -> Self {
+        self.workspace_dir = Some(workspace_dir);
+        self
+    }
+
+    /// Load the host operator ceiling from disk, failing closed unless `allow_default_ceiling` is enabled.
     pub fn load_host_ceiling(&self) -> Result<HostCeilingConfig, IsolationError> {
         if self.ceiling_path.is_file() {
             HostCeilingConfig::from_path(&self.ceiling_path)
-        } else {
+        } else if self.allow_default_ceiling {
             Ok(default_host_ceiling(&self.node_id, &self.arch))
+        } else {
+            Err(IsolationError::InvalidHostCeiling {
+                field: "ceiling_path".to_string(),
+                reason: format!(
+                    "Host ceiling file '{}' does not exist or is unreadable; failing closed (set MU_CI_WORKER_ALLOW_DEFAULT_CEILING=true only in tests/explicit override)",
+                    self.ceiling_path.display()
+                ),
+            })
         }
     }
 
@@ -238,6 +486,7 @@ impl WorkerSandboxRunner {
     ) -> Result<EffectiveSandboxPolicy, IsolationError> {
         let ceiling = self.load_host_ceiling()?;
         let desired_file = self.load_desired_security(stage_dir, &ceiling)?;
+        let active_state = active_state_root(self.workspace_dir.as_deref(), stage_dir);
 
         let profile_name = if spec.profile_name.trim().is_empty() {
             &desired_file.default_profile
@@ -245,15 +494,174 @@ impl WorkerSandboxRunner {
             &spec.profile_name
         };
 
-        let desired_profile = desired_file.profiles.get(profile_name).ok_or_else(|| {
+        let raw_profile = desired_file.profiles.get(profile_name).ok_or_else(|| {
             IsolationError::UnknownSecurityProfile {
                 profile_name: profile_name.to_string(),
             }
         })?;
 
-        let task_config = constraint_spec_to_task_config(spec);
+        let mut desired_profile = raw_profile.clone();
+        desired_profile.read_paths = desired_profile
+            .read_paths
+            .iter()
+            .map(|p| {
+                translate_state_path(p, active_state.as_deref(), &ceiling.allowed_read_prefixes)
+            })
+            .collect();
 
-        resolve_effective_policy(&ceiling, desired_profile, &task_config)
+        let mut scoped_profile_writes = Vec::new();
+        for p in &desired_profile.write_paths {
+            let translated =
+                translate_state_path(p, active_state.as_deref(), &ceiling.allowed_write_prefixes);
+            if is_ssh_path(&translated) {
+                continue;
+            }
+            if is_broad_state_root(&translated, active_state.as_deref()) {
+                push_unique_clean(&mut scoped_profile_writes, stage_dir.to_path_buf());
+                if let Some(ref state) = active_state {
+                    for sub in [".cargo", ".cache"] {
+                        let candidate = state.join(sub);
+                        if path_matches_prefixes(&candidate, &ceiling.allowed_write_prefixes) {
+                            push_unique_clean(&mut scoped_profile_writes, candidate);
+                        }
+                    }
+                }
+            } else {
+                push_unique_clean(&mut scoped_profile_writes, translated);
+            }
+        }
+        desired_profile.write_paths = scoped_profile_writes;
+
+        desired_profile.exec_paths = desired_profile
+            .exec_paths
+            .iter()
+            .map(|p| {
+                translate_state_path(p, active_state.as_deref(), &ceiling.allowed_exec_prefixes)
+            })
+            .collect();
+
+        let mut task_config = constraint_spec_to_task_config(spec);
+
+        task_config.read_paths = spec
+            .read_paths
+            .iter()
+            .filter_map(|raw| resolve_relative_stage_path(raw, stage_dir))
+            .map(|p| translate_state_path(&p, active_state.as_deref(), &desired_profile.read_paths))
+            .collect();
+
+        task_config.write_paths = spec
+            .write_paths
+            .iter()
+            .filter_map(|raw| resolve_relative_stage_path(raw, stage_dir))
+            .map(|p| {
+                translate_state_path(&p, active_state.as_deref(), &desired_profile.write_paths)
+            })
+            .filter(|p| !is_ssh_path(p))
+            .collect();
+
+        if !task_config.write_paths.is_empty() {
+            let mut extra_writes = Vec::new();
+            for candidate in [Some(stage_dir.to_path_buf()), Some(std::env::temp_dir())]
+                .into_iter()
+                .flatten()
+                .chain(
+                    active_state
+                        .iter()
+                        .flat_map(|s| [s.join(".cargo"), s.join(".cache")].into_iter()),
+                )
+            {
+                if !is_ssh_path(&candidate)
+                    && path_matches_prefixes(&candidate, &desired_profile.write_paths)
+                    && path_matches_prefixes(&candidate, &ceiling.allowed_write_prefixes)
+                {
+                    extra_writes.push(candidate);
+                }
+            }
+            // Only augment when every explicit task write path is already valid inside profile
+            if task_config
+                .write_paths
+                .iter()
+                .all(|p| path_matches_prefixes(p, &desired_profile.write_paths))
+            {
+                for extra in extra_writes {
+                    push_unique_clean(&mut task_config.write_paths, extra);
+                }
+            }
+        }
+
+        let mut resolved_execs = Vec::new();
+        for raw in &spec.exec_paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_bare_name = !trimmed.starts_with('/') && !trimmed.contains('/');
+            if let Some(p) = resolve_exec_spec_entry(trimmed, stage_dir) {
+                let translated =
+                    translate_state_path(&p, active_state.as_deref(), &desired_profile.exec_paths);
+                if is_bare_name && !path_matches_prefixes(&translated, &desired_profile.exec_paths)
+                {
+                    continue;
+                }
+                push_unique_clean(&mut resolved_execs, translated);
+            }
+        }
+        if !resolved_execs.is_empty()
+            && resolved_execs
+                .iter()
+                .all(|p| path_matches_prefixes(p, &desired_profile.exec_paths))
+        {
+            for p in &desired_profile.exec_paths {
+                push_unique_clean(&mut resolved_execs, p.clone());
+            }
+        }
+        task_config.exec_paths = resolved_execs;
+
+        let mut effective = resolve_effective_policy(&ceiling, &desired_profile, &task_config)?;
+
+        // Augment read_paths with minimal OS runtime read paths and active toolchain dirs within ceiling
+        let mut runtime_reads: Vec<PathBuf> =
+            RUNTIME_READ_PATHS.iter().map(PathBuf::from).collect();
+        runtime_reads.push(stage_dir.to_path_buf());
+        if let Some(ref state) = active_state {
+            for sub in [".cargo", ".rustup", ".local"] {
+                runtime_reads.push(state.join(sub));
+            }
+        }
+        for env_key in ["CARGO_HOME", "RUSTUP_HOME"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let p = PathBuf::from(val.trim());
+                if p.is_absolute() {
+                    runtime_reads.push(p);
+                }
+            }
+        }
+        for candidate in runtime_reads {
+            if path_matches_prefixes(&candidate, &ceiling.allowed_read_prefixes) {
+                push_unique_clean(&mut effective.read_paths, candidate);
+            }
+        }
+
+        // Ensure stage_dir is executable (cargo test binaries / build.rs) when within ceiling
+        if path_matches_prefixes(stage_dir, &ceiling.allowed_exec_prefixes) {
+            push_unique_clean(&mut effective.exec_paths, stage_dir.to_path_buf());
+        }
+
+        // Final safeguard: never retain broad state roots or `.ssh` in stage write_paths
+        effective
+            .write_paths
+            .retain(|p| !is_ssh_path(p) && !is_broad_state_root(p, active_state.as_deref()));
+        if effective.write_paths.is_empty() && !task_config.deny_all_writes {
+            if path_matches_prefixes(stage_dir, &ceiling.allowed_write_prefixes) {
+                push_unique_clean(&mut effective.write_paths, stage_dir.to_path_buf());
+            }
+            let tmp = std::env::temp_dir();
+            if path_matches_prefixes(&tmp, &ceiling.allowed_write_prefixes) {
+                push_unique_clean(&mut effective.write_paths, tmp);
+            }
+        }
+
+        Ok(effective)
     }
 
     /// Lower an effective policy into a concrete `SandboxExecutionPlan`.
@@ -272,25 +680,6 @@ impl WorkerSandboxRunner {
                 sandbox.build_execution_plan(effective, argv)
             }
         }
-    }
-
-    /// Conditionally register the calling thread with `/proc/set_ai_thread` if running
-    /// on SpacemiT K3 `spacemit-hmp` kernel and targeting Cluster 1 (A100 cores).
-    pub fn apply_thread_registration_if_needed(
-        &self,
-        policy: &EffectiveSandboxPolicy,
-    ) -> Result<bool, IsolationError> {
-        #[cfg(target_os = "linux")]
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
-        #[cfg(not(target_os = "linux"))]
-        let tid = std::process::id();
-
-        mu_ci_isolation::register_ai_thread_if_present(
-            &self.proc_ai_thread_path,
-            tid,
-            policy.cpu_affinity_mask,
-            policy.require_set_ai_thread,
-        )
     }
 
     /// Fail-closed audit handler translating `IsolationError` into a `SecurityGrantDenied` report.
@@ -391,8 +780,10 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_attenuation_safe_defaults() {
-        let runner = WorkerSandboxRunner::new("worker-node".to_string(), "x86_64".to_string());
+        let runner = WorkerSandboxRunner::new("worker-node".to_string(), "x86_64".to_string())
+            .with_allow_default_ceiling(true);
         let stage_dir = tempdir().unwrap();
 
         let spec = SandboxConstraintSpec {
@@ -414,6 +805,149 @@ pub mod tests {
         assert_eq!(effective.backend, MuBackendKind::Kernel);
         assert_eq!(effective.memlock_limit_kb, 1024);
         assert_eq!(effective.max_pids, 128);
+    }
+
+    #[test]
+    fn test_load_host_ceiling_fails_closed_without_override() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing-ceiling.yml");
+
+        let strict_runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".to_string(),
+            "x86_64".to_string(),
+            missing.clone(),
+            dir.path().join("set_ai_thread"),
+        );
+        let err = strict_runner
+            .load_host_ceiling()
+            .expect_err("Missing ceiling.yml must fail closed by default");
+        assert!(err.to_string().contains("ceiling"));
+
+        let mut env_map: std::collections::HashMap<&str, String> = Default::default();
+        env_map.insert(
+            "MU_CI_ISOLATION_CEILING_PATH",
+            missing.to_string_lossy().to_string(),
+        );
+        env_map.insert("MU_CI_WORKER_ALLOW_DEFAULT_CEILING", "true".to_string());
+        let override_runner = WorkerSandboxRunner::new_with_env(
+            "worker-node".to_string(),
+            "x86_64".to_string(),
+            |k| env_map.get(k).cloned(),
+        );
+        assert!(override_runner.load_host_ceiling().is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_relative_paths_state_translation_runtime_reads_and_ssh_exclusion() {
+        let dir = tempdir().unwrap();
+        let ceiling_path = dir.path().join("ceiling.yml");
+        let state_root = dir.path().join("state");
+        let workspace_dir = state_root.join("workspace");
+        let stage_dir = workspace_dir.join("jobs/job-1/stage-1");
+        std::fs::create_dir_all(stage_dir.join(".muci")).unwrap();
+        std::fs::create_dir_all(state_root.join(".cargo/bin")).unwrap();
+        std::fs::create_dir_all(state_root.join(".cache")).unwrap();
+        std::fs::create_dir_all(state_root.join(".ssh")).unwrap();
+
+        let ceiling_yaml = format!(
+            r#"
+node_id: worker-node
+arch: x86_64
+allowed_backends: [Kernel]
+allowed_read_prefixes: [/bin, /lib, /lib64, /usr, /etc, /dev, /proc, /sys/devices/system/cpu, {}]
+allowed_write_prefixes: [/tmp, {}]
+allowed_exec_prefixes: [/bin, /usr/bin, /usr/local/bin, {}]
+allowed_egress_cidrs: []
+max_memlock_kb: 65536
+max_cpu_cores: 4
+max_memory_mb: 8192
+max_pids: 512
+allow_spacemit_ai_thread: false
+"#,
+            state_root.display(),
+            state_root.display(),
+            state_root.display(),
+        );
+        std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
+
+        let security_yaml = r#"
+default_profile: default_ci
+profiles:
+  default_ci:
+    backend: Kernel
+    read_paths:
+      - /usr
+      - /bin
+      - /lib
+      - /var/lib/action-runner/.cargo
+      - /var/lib/action-runner
+    write_paths:
+      - /var/lib/action-runner
+      - /tmp
+    exec_paths:
+      - /usr/bin
+      - /bin
+      - /var/lib/action-runner/.cargo/bin
+    network_egress_cidrs: []
+    memlock_limit_kb: 65536
+    max_pids: 256
+"#;
+        std::fs::write(stage_dir.join(".muci/security.yml"), security_yaml).unwrap();
+
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".to_string(),
+            "x86_64".to_string(),
+            ceiling_path,
+            dir.path().join("set_ai_thread"),
+        )
+        .with_workspace_dir(workspace_dir);
+
+        let spec = SandboxConstraintSpec {
+            profile_name: String::new(),
+            backend: IpcBackendKind::Kernel,
+            read_paths: vec![".".to_string(), "/var/lib/action-runner/.cargo".to_string()],
+            write_paths: vec![
+                "target".to_string(),
+                "dist".to_string(),
+                "/var/lib/action-runner/.ssh".to_string(),
+            ],
+            exec_paths: vec!["cargo".to_string(), "/usr/bin".to_string()],
+            network_mode: IpcNetworkEgressMode::Offline,
+            memlock_limit_kb: 1024,
+            max_pids: 128,
+            require_set_ai_thread: false,
+        };
+
+        let effective = runner
+            .evaluate_policy(&stage_dir, &spec)
+            .expect("Relative paths and state translation must succeed");
+        assert!(effective.read_paths.contains(&stage_dir));
+        assert!(effective
+            .read_paths
+            .contains(&PathBuf::from("/etc/ld.so.cache")));
+        assert!(effective.read_paths.contains(&PathBuf::from("/proc")));
+        assert!(effective
+            .read_paths
+            .contains(&PathBuf::from("/sys/devices/system/cpu")));
+        assert!(effective.write_paths.contains(&stage_dir));
+        assert!(effective.write_paths.contains(&stage_dir.join("target")));
+        assert!(effective.write_paths.contains(&stage_dir.join("dist")));
+        assert!(effective.write_paths.contains(&state_root.join(".cargo")));
+        assert!(effective.write_paths.contains(&state_root.join(".cache")));
+        assert!(
+            !effective
+                .write_paths
+                .iter()
+                .any(|p| p.components().any(|c| c.as_os_str() == ".ssh")),
+            ".ssh must never be in write_paths: {:?}",
+            effective.write_paths
+        );
+        assert!(
+            !effective.write_paths.contains(&state_root),
+            "Broad state_root must not be in write_paths: {:?}",
+            effective.write_paths
+        );
     }
 
     #[test]
@@ -526,7 +1060,7 @@ allow_spacemit_ai_thread: false
     }
 
     #[test]
-    fn test_conditional_proc_ai_thread_registration() {
+    fn test_kernel_plan_preserves_k3_ai_thread_registration_for_child_pre_exec() {
         let dir = tempdir().unwrap();
         let proc_path = dir.path().join("set_ai_thread");
 
@@ -534,10 +1068,9 @@ allow_spacemit_ai_thread: false
             "worker-riscv64".to_string(),
             "riscv64".to_string(),
             dir.path().join("ceiling.yml"),
-            proc_path.clone(),
+            proc_path,
         );
 
-        // When require_set_ai_thread is false, does not attempt procfs write
         let policy = default_host_ceiling("worker-riscv64", "riscv64");
         let effective = EffectiveSandboxPolicy {
             node_id: policy.node_id,
@@ -552,44 +1085,18 @@ allow_spacemit_ai_thread: false
             max_memory_mb: 1024,
             max_cpu_cores: 4,
             cpu_affinity_mask: Some(0xFF00),
-            require_set_ai_thread: false,
-        };
-
-        let res = runner
-            .apply_thread_registration_if_needed(&effective)
-            .unwrap();
-        assert!(
-            !res,
-            "Should return false when require_set_ai_thread is false"
-        );
-
-        // When require_set_ai_thread is true and procfs node is absent (vanilla kernel)
-        let effective_true = EffectiveSandboxPolicy {
             require_set_ai_thread: true,
-            ..effective.clone()
+            bind_tcp_ports: Vec::new(),
+            connect_tcp_ports: Vec::new(),
+            selinux_exec_context: None,
+            strict_write_paths: false,
         };
-        let res2 = runner
-            .apply_thread_registration_if_needed(&effective_true)
-            .unwrap();
-        assert!(
-            !res2,
-            "Should return false cleanly when procfs node does not exist (vanilla kernel)"
-        );
 
-        // When procfs node exists (spacemit-hmp kernel)
-        std::fs::write(&proc_path, "").unwrap();
-        let res3 = runner
-            .apply_thread_registration_if_needed(&effective_true)
-            .unwrap();
-        assert!(
-            res3,
-            "Should return true and write TID when procfs node exists"
-        );
-        let contents = std::fs::read_to_string(&proc_path).unwrap();
-        assert!(
-            !contents.trim().is_empty(),
-            "Thread ID must be written to procfs node"
-        );
+        let plan = runner
+            .build_execution_plan(&effective, &[OsString::from("/bin/true")])
+            .expect("build_execution_plan must succeed");
+        assert!(plan.require_set_ai_thread);
+        assert_eq!(plan.cpu_affinity_mask, Some(0xFF00));
     }
 
     #[test]
