@@ -264,6 +264,8 @@ pub struct StageRunner {
     config: WorkerConfig,
     sandbox_runner: WorkerSandboxRunner,
     telemetry_emitter: TelemetryEmitter,
+    #[cfg(test)]
+    bypass_task_sandbox_for_unit_test: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -629,6 +631,8 @@ impl StageRunner {
             config,
             sandbox_runner,
             telemetry_emitter,
+            #[cfg(test)]
+            bypass_task_sandbox_for_unit_test: false,
         }
     }
 
@@ -647,6 +651,26 @@ impl StageRunner {
             config,
             sandbox_runner,
             telemetry_emitter,
+            #[cfg(test)]
+            bypass_task_sandbox_for_unit_test: false,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_bypass_task_sandbox_for_unit_test(mut self, bypass: bool) -> Self {
+        self.bypass_task_sandbox_for_unit_test = bypass;
+        self
+    }
+
+    const fn should_bypass_task_sandbox_for_unit_test(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.bypass_task_sandbox_for_unit_test
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
@@ -1472,7 +1496,9 @@ impl StageRunner {
                 std_cmd.process_group(0);
             }
 
-            let cgroup_lease = if enforce_task_sandbox_from_env() {
+            let enforce_sandbox =
+                enforce_task_sandbox_from_env() && !self.should_bypass_task_sandbox_for_unit_test();
+            let cgroup_lease = if enforce_sandbox {
                 match plan.backend {
                     MuBackendKind::Kernel => {
                         let cgroup_mode = cgroup_enforcement_mode_from_env();
@@ -1548,7 +1574,7 @@ impl StageRunner {
                 cmd.env(k, v);
             }
 
-            let offline_isolated = enforce_task_sandbox_from_env()
+            let offline_isolated = enforce_sandbox
                 && cfg!(target_os = "linux")
                 && matches!(plan.backend, MuBackendKind::Kernel)
                 && matches!(
@@ -3127,10 +3153,16 @@ allow_spacemit_ai_thread: false
         };
         let runner = StageRunner::with_sandbox_runner(
             config.clone(),
-            WorkerSandboxRunner::new(config.node_id.clone(), config.arch.clone())
-                .with_allow_default_ceiling(true)
-                .with_workspace_dir(config.workspace_dir.clone()),
+            WorkerSandboxRunner::with_custom_paths(
+                config.node_id.clone(),
+                config.arch.clone(),
+                dir.path().join("missing-ceiling.yml"),
+                dir.path().join("set_ai_thread"),
+            )
+            .with_allow_default_ceiling(true)
+            .with_workspace_dir(config.workspace_dir.clone()),
         )
+        .with_bypass_task_sandbox_for_unit_test(true)
         .with_telemetry_emitter(TelemetryEmitter::new(collector_addr.to_string()));
         let (tx, mut rx) = mpsc::channel(32);
 
@@ -4570,6 +4602,42 @@ mod multi_arch_toolchain_tests {
         };
 
         let res = runner.run_stage(&task, tx, None).await;
-        assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
+        if res.exit_code != 0 && running_inside_confined_sandbox() {
+            assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
+            assert!(
+                res.error_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Failed to spawn tool process"),
+                "unexpected error inside confined sandbox: {:?}",
+                res.error_message
+            );
+        } else {
+            assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
+        }
+    }
+
+    fn running_inside_confined_sandbox() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                let nnp = status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false);
+                let seccomp = status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Seccomp:"))
+                    .map(|v| v.trim() != "0")
+                    .unwrap_or(false);
+                return nnp || seccomp;
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 }

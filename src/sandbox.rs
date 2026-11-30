@@ -883,8 +883,14 @@ pub mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_attenuation_safe_defaults() {
-        let runner = WorkerSandboxRunner::new("worker-node".to_string(), "x86_64".to_string())
-            .with_allow_default_ceiling(true);
+        let dir = tempdir().unwrap();
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".to_string(),
+            "x86_64".to_string(),
+            dir.path().join("missing-ceiling.yml"),
+            dir.path().join("set_ai_thread"),
+        )
+        .with_allow_default_ceiling(true);
         let stage_dir = tempdir().unwrap();
 
         let spec = SandboxConstraintSpec {
