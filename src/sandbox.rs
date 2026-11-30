@@ -51,7 +51,9 @@ pub fn current_hard_memlock_kb() -> Option<u64> {
         // SAFETY: `getrlimit` writes to a valid stack-allocated `libc::rlimit`.
         let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rlim) };
         if rc == 0 && rlim.rlim_max != libc::RLIM_INFINITY && rlim.rlim_max > 0 {
-            return Some((rlim.rlim_max as u64 / 1024).max(1));
+            #[allow(clippy::unnecessary_cast)]
+            let max_bytes = rlim.rlim_max as u64;
+            return Some((max_bytes / 1024).max(1));
         }
         None
     }
