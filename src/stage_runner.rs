@@ -1555,6 +1555,12 @@ impl StageRunner {
                     effective.network_mode,
                     mu_ci_isolation::NetworkEgressMode::Offline
                 );
+            if offline_isolated
+                && inv.tool_name.starts_with("cargo-")
+                && inv.tool_name != "cargo-fmt"
+            {
+                cmd.env("CARGO_NET_OFFLINE", "true");
+            }
             if let Err(sccache_err) = self.apply_sccache_env(&mut cmd, task, inv, offline_isolated)
             {
                 if let Some(mut lease) = cgroup_lease {
