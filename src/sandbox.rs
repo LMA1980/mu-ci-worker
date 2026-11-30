@@ -541,11 +541,21 @@ impl WorkerSandboxRunner {
             if is_broad_state_root(&translated, active_state.as_deref()) {
                 push_unique_clean(&mut scoped_profile_writes, stage_dir.to_path_buf());
                 if let Some(ref state) = active_state {
-                    for sub in [".cargo", ".cache"] {
+                    for sub in [".cargo", ".cache", "workspace/target_shared", "tmp"] {
                         let candidate = state.join(sub);
                         if path_matches_prefixes(&candidate, &ceiling.allowed_write_prefixes) {
                             push_unique_clean(&mut scoped_profile_writes, candidate);
                         }
+                    }
+                }
+                if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
+                    let p = PathBuf::from(td.trim());
+                    if p.is_absolute()
+                        && !is_ssh_path(&p)
+                        && !is_broad_state_root(&p, active_state.as_deref())
+                        && path_matches_prefixes(&p, &ceiling.allowed_write_prefixes)
+                    {
+                        push_unique_clean(&mut scoped_profile_writes, p);
                     }
                 }
             } else {
@@ -586,10 +596,20 @@ impl WorkerSandboxRunner {
             for candidate in [Some(stage_dir.to_path_buf()), Some(std::env::temp_dir())]
                 .into_iter()
                 .flatten()
+                .chain(active_state.iter().flat_map(|s| {
+                    [
+                        s.join(".cargo"),
+                        s.join(".cache"),
+                        s.join("workspace/target_shared"),
+                        s.join("tmp"),
+                    ]
+                    .into_iter()
+                }))
                 .chain(
-                    active_state
-                        .iter()
-                        .flat_map(|s| [s.join(".cargo"), s.join(".cache")].into_iter()),
+                    std::env::var("CARGO_TARGET_DIR")
+                        .ok()
+                        .map(|v| PathBuf::from(v.trim()))
+                        .filter(|p| p.is_absolute()),
                 )
             {
                 if !is_ssh_path(&candidate)
@@ -670,9 +690,26 @@ impl WorkerSandboxRunner {
             }
         }
 
-        // Ensure stage_dir is executable (cargo test binaries / build.rs) when within ceiling
+        // Ensure stage_dir and Cargo shared target dirs are executable (cargo test binaries / build.rs) when within ceiling
         if path_matches_prefixes(stage_dir, &ceiling.allowed_exec_prefixes) {
             push_unique_clean(&mut effective.exec_paths, stage_dir.to_path_buf());
+        }
+        if !effective.exec_paths.is_empty() {
+            let mut target_execs = Vec::new();
+            if let Some(ref state) = active_state {
+                target_execs.push(state.join("workspace/target_shared"));
+            }
+            if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
+                let p = PathBuf::from(td.trim());
+                if p.is_absolute() {
+                    target_execs.push(p);
+                }
+            }
+            for target_dir in target_execs {
+                if path_matches_prefixes(&target_dir, &ceiling.allowed_exec_prefixes) {
+                    push_unique_clean(&mut effective.exec_paths, target_dir);
+                }
+            }
         }
 
         // Augment exec_paths with OS ELF dynamic linker / shared library dirs when binary execution
