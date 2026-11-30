@@ -134,11 +134,9 @@ pub fn default_host_ceiling(node_id: &str, arch: &str) -> HostCeilingConfig {
 }
 
 /// Construct a default repository desired security profile from host ceiling when `.actionrunner/security.yml` is absent.
+/// OS hard `RLIMIT_MEMLOCK` clamping happens monotonically after `resolve_effective_policy`.
 pub fn default_security_file_from_ceiling(ceiling: &HostCeilingConfig) -> DesiredSecurityFile {
-    let mut memlock_kb = ceiling.max_memlock_kb.min(MAX_K3_MEMLOCK_KB).min(65_536);
-    if let Some(hard_kb) = current_hard_memlock_kb() {
-        memlock_kb = memlock_kb.min(hard_kb);
-    }
+    let memlock_kb = ceiling.max_memlock_kb.min(MAX_K3_MEMLOCK_KB).min(65_536);
 
     let mut profiles = BTreeMap::new();
     profiles.insert(
@@ -1267,9 +1265,13 @@ allow_spacemit_ai_thread: false
             dir.path().join("set_ai_thread"),
         );
 
-        let effective = runner
-            .evaluate_policy(dir.path(), &SandboxConstraintSpec::default())
-            .expect("policy evaluation should succeed");
+        let tool_spec = SandboxConstraintSpec {
+            memlock_limit_kb: 65_536,
+            ..SandboxConstraintSpec::default()
+        };
+        let effective = runner.evaluate_policy(dir.path(), &tool_spec).expect(
+            "policy evaluation should accept 65536 KiB tool default and clamp after resolution",
+        );
 
         assert!(effective.exec_paths.contains(&PathBuf::from("/usr/lib")));
         assert!(effective.exec_paths.contains(&PathBuf::from("/lib64")));
