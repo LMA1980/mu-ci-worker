@@ -41,8 +41,9 @@ const RUNTIME_READ_PATHS: &[&str] = &[
 ];
 
 // Dynamically-linked Linux ELF binaries require AccessFs::Execute on the dynamic linker (`ld-linux*.so*`)
-// and shared library directories under Landlock.
-const RUNTIME_LOADER_EXEC_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
+// and shared library / compiler helper directories (`/usr/libexec` for gcc `collect2`/`cc1`) under Landlock.
+const RUNTIME_LOADER_EXEC_PATHS: &[&str] =
+    &["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/libexec"];
 
 /// Returns the calling process's current hard `RLIMIT_MEMLOCK` ceiling in KiB on Linux, if bounded.
 #[must_use]
@@ -85,6 +86,7 @@ pub fn default_host_ceiling(node_id: &str, arch: &str) -> HostCeilingConfig {
         PathBuf::from("/lib64"),
         PathBuf::from("/usr/lib"),
         PathBuf::from("/usr/lib64"),
+        PathBuf::from("/usr/libexec"),
         PathBuf::from(CANONICAL_STATE_ROOT),
         PathBuf::from(LEGACY_STATE_ROOT),
         std::env::temp_dir(),
@@ -1316,6 +1318,9 @@ allow_spacemit_ai_thread: false
 
         assert!(effective.exec_paths.contains(&PathBuf::from("/usr/lib")));
         assert!(effective.exec_paths.contains(&PathBuf::from("/lib64")));
+        assert!(effective
+            .exec_paths
+            .contains(&PathBuf::from("/usr/libexec")));
         assert!(effective.write_paths.contains(&PathBuf::from("/dev/null")));
         assert!(effective
             .read_paths
