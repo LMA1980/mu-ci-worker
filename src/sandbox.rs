@@ -704,6 +704,9 @@ impl WorkerSandboxRunner {
                 push_unique_clean(&mut effective.write_paths, tmp);
             }
         }
+        if !task_config.deny_all_writes {
+            push_unique_clean(&mut effective.write_paths, PathBuf::from("/dev/null"));
+        }
 
         Ok(effective)
     }
@@ -1275,6 +1278,7 @@ allow_spacemit_ai_thread: false
 
         assert!(effective.exec_paths.contains(&PathBuf::from("/usr/lib")));
         assert!(effective.exec_paths.contains(&PathBuf::from("/lib64")));
+        assert!(effective.write_paths.contains(&PathBuf::from("/dev/null")));
         if let Some(hard_kb) = current_hard_memlock_kb() {
             assert!(effective.memlock_limit_kb <= hard_kb);
         }

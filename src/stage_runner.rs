@@ -1548,7 +1548,15 @@ impl StageRunner {
                 cmd.env(k, v);
             }
 
-            if let Err(sccache_err) = self.apply_sccache_env(&mut cmd, task, inv) {
+            let offline_isolated = enforce_task_sandbox_from_env()
+                && cfg!(target_os = "linux")
+                && matches!(plan.backend, MuBackendKind::Kernel)
+                && matches!(
+                    effective.network_mode,
+                    mu_ci_isolation::NetworkEgressMode::Offline
+                );
+            if let Err(sccache_err) = self.apply_sccache_env(&mut cmd, task, inv, offline_isolated)
+            {
                 if let Some(mut lease) = cgroup_lease {
                     let _ = lease.kill_and_cleanup();
                 }
@@ -2124,6 +2132,7 @@ impl StageRunner {
         cmd: &mut Command,
         task: &StageDispatchTask,
         inv: &TypedTaskInvocation,
+        offline_kernel_sandbox: bool,
     ) -> Result<(), String> {
         let mode = Self::resolve_effective_sccache_mode(task, inv);
         if mode == SccacheMode::Off {
@@ -2134,6 +2143,32 @@ impl StageRunner {
 
         let sccache_bin = WorkerConfig::detect_sccache_bin();
         let sccache_extra_env = WorkerConfig::load_sccache_env();
+
+        if offline_kernel_sandbox && Self::is_sccache_eligible_tool(&inv.tool_name) {
+            let has_uds = sccache_extra_env
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("SCCACHE_SERVER_UDS") && !v.trim().is_empty())
+                || std::env::var("SCCACHE_SERVER_UDS")
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+            if !has_uds {
+                if mode == SccacheMode::Mandatory {
+                    return Err(format!(
+                        "Stage '{}' (task '{}') requires sccache: mandatory, which cannot reach host TCP sccache inside an Offline (CLONE_NEWNET) KernelSandbox",
+                        task.stage_id, inv.task_id
+                    ));
+                }
+                info!(
+                    job_id = %task.job_id,
+                    stage_id = %task.stage_id,
+                    task_id = %inv.task_id,
+                    "Skipping host TCP sccache wrapper inside Offline (CLONE_NEWNET) KernelSandbox"
+                );
+                cmd.env_remove("RUSTC_WRAPPER");
+                cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+                return Ok(());
+            }
+        }
 
         let envs =
             self.compute_sccache_env(task, inv, sccache_bin.as_deref(), &sccache_extra_env)?;
@@ -3360,6 +3395,18 @@ allow_spacemit_ai_thread: false
             StageRunner::resolve_effective_sccache_mode(&mixed_stage, &mixed_stage.tasks[2]),
             SccacheMode::Mandatory
         );
+
+        // 7. Offline (CLONE_NEWNET) KernelSandbox bypasses host TCP sccache in Try mode
+        //    and fails fast in Mandatory mode.
+        let mut cmd_try = tokio::process::Command::new("cargo");
+        cmd_try.env("RUSTC_WRAPPER", "/usr/local/bin/sccache");
+        runner
+            .apply_sccache_env(&mut cmd_try, &task_try, &inv_clippy, true)
+            .expect("try mode must skip host TCP sccache cleanly in offline sandbox");
+        let err_mand = runner
+            .apply_sccache_env(&mut cmd_try, &task_try, &inv_mandatory, true)
+            .expect_err("mandatory mode must fail fast in offline sandbox without UDS");
+        assert!(err_mand.contains("CLONE_NEWNET"));
     }
 
     #[test]
