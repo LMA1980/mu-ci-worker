@@ -46,7 +46,7 @@ const RUNTIME_LOADER_EXEC_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr
 /// Returns the calling process's current hard `RLIMIT_MEMLOCK` ceiling in KiB on Linux, if bounded.
 #[must_use]
 pub fn current_hard_memlock_kb() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     {
         let mut rlim = libc::rlimit {
             rlim_cur: 0,
@@ -61,7 +61,7 @@ pub fn current_hard_memlock_kb() -> Option<u64> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(miri))))]
     {
         None
     }
