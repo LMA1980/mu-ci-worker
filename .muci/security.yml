@@ -8,12 +8,15 @@ profiles:
       - /bin
       - /lib
       - /etc/ssl
+      - /etc/gitconfig
       - /var/lib/action-runner/.rustup
       - /var/lib/action-runner/.cargo
       - /var/lib/action-runner/.local
       - /var/lib/action-runner
     write_paths:
       - /var/lib/action-runner
+      - /var/lib/action-runner/workspace/target_shared
+      - /var/lib/action-runner/tmp
       - /tmp
     exec_paths:
       - /usr/bin
@@ -22,6 +25,7 @@ profiles:
       - /var/lib/action-runner/.cargo/bin
       - /var/lib/action-runner/.rustup
       - /var/lib/action-runner/.local/bin
+      - /var/lib/action-runner/workspace/target_shared
     network_egress_cidrs: []
     memlock_limit_kb: 65536
     max_pids: 256
