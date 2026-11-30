@@ -30,6 +30,7 @@ const RUNTIME_READ_PATHS: &[&str] = &[
     "/usr/lib",
     "/etc/ld.so.cache",
     "/etc/alternatives",
+    "/etc/gitconfig",
     "/etc/resolv.conf",
     "/etc/hosts",
     "/etc/passwd",
@@ -1279,6 +1280,9 @@ allow_spacemit_ai_thread: false
         assert!(effective.exec_paths.contains(&PathBuf::from("/usr/lib")));
         assert!(effective.exec_paths.contains(&PathBuf::from("/lib64")));
         assert!(effective.write_paths.contains(&PathBuf::from("/dev/null")));
+        assert!(effective
+            .read_paths
+            .contains(&PathBuf::from("/etc/gitconfig")));
         if let Some(hard_kb) = current_hard_memlock_kb() {
             assert!(effective.memlock_limit_kb <= hard_kb);
         }

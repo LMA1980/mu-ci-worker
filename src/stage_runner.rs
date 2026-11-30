@@ -2277,6 +2277,42 @@ impl StageRunner {
         }
     }
 
+    /// Pre-fetch locked Cargo dependencies on the host before entering an `Offline` (`CLONE_NEWNET`) sandbox.
+    async fn prefetch_locked_cargo_deps(
+        &self,
+        stage_dir: &Path,
+        task: &StageDispatchTask,
+        log_tx: &mpsc::Sender<Vec<u8>>,
+    ) {
+        let needs_cargo_deps = task.tasks.iter().any(|inv| {
+            let tool = inv.tool_name.as_str();
+            tool.starts_with("cargo-") && tool != "cargo-fmt"
+        });
+        if !needs_cargo_deps {
+            return;
+        }
+        for root in [stage_dir.to_path_buf(), stage_dir.join("code")] {
+            let lock_path = root.join("Cargo.lock");
+            let manifest_path = root.join("Cargo.toml");
+            if lock_path.is_file() && manifest_path.is_file() {
+                let mut fetch_cmd = Command::new("cargo");
+                fetch_cmd
+                    .args(["fetch", "--locked", "--manifest-path"])
+                    .arg(&manifest_path)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .current_dir(&root);
+                if !self.run_git_captured(fetch_cmd, task, log_tx).await {
+                    warn!(
+                        job_id = %task.job_id,
+                        stage_id = %task.stage_id,
+                        manifest = %manifest_path.display(),
+                        "Pre-sandbox cargo fetch --locked failed; proceeding"
+                    );
+                }
+            }
+        }
+    }
+
     async fn prepare_stage_workspace(
         &self,
         task: &StageDispatchTask,
@@ -2366,6 +2402,8 @@ impl StageRunner {
                     emit_git_log(
                         "[ActionRunner-rs] Git submodules synchronized successfully".to_string(),
                     );
+                    self.prefetch_locked_cargo_deps(&stage_dir, task, log_tx)
+                        .await;
                     return stage_dir;
                 }
             }
@@ -2453,6 +2491,8 @@ impl StageRunner {
         let _ = self.run_git_captured(submod_cmd, task, log_tx).await;
 
         emit_git_log("[ActionRunner-rs] Git submodules synchronized successfully".to_string());
+        self.prefetch_locked_cargo_deps(&stage_dir, task, log_tx)
+            .await;
 
         stage_dir
     }
