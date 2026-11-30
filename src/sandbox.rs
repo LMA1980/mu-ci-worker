@@ -39,6 +39,10 @@ const RUNTIME_READ_PATHS: &[&str] = &[
     "/sys/devices/system/cpu",
 ];
 
+// Dynamically-linked Linux ELF binaries require AccessFs::Execute on the dynamic linker (`ld-linux*.so*`)
+// and shared library directories under Landlock.
+const RUNTIME_LOADER_EXEC_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
+
 /// Returns the calling process's current hard `RLIMIT_MEMLOCK` ceiling in KiB on Linux, if bounded.
 #[must_use]
 pub fn current_hard_memlock_kb() -> Option<u64> {
@@ -76,6 +80,10 @@ pub fn default_host_ceiling(node_id: &str, arch: &str) -> HostCeilingConfig {
         PathBuf::from("/usr/bin"),
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/opt"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/lib64"),
         PathBuf::from(CANONICAL_STATE_ROOT),
         PathBuf::from(LEGACY_STATE_ROOT),
         std::env::temp_dir(),
@@ -83,11 +91,24 @@ pub fn default_host_ceiling(node_id: &str, arch: &str) -> HostCeilingConfig {
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home.trim());
         if home_path.is_absolute() {
-            allowed_write_prefixes.push(home_path.join(".cargo"));
-            allowed_write_prefixes.push(home_path.join(".cache"));
-            allowed_exec_prefixes.push(home_path.join(".cargo"));
-            allowed_exec_prefixes.push(home_path.join(".rustup"));
-            allowed_exec_prefixes.push(home_path.join(".local"));
+            push_unique_clean(&mut allowed_write_prefixes, home_path.join(".cargo"));
+            push_unique_clean(&mut allowed_write_prefixes, home_path.join(".cache"));
+            push_unique_clean(&mut allowed_exec_prefixes, home_path.join(".cargo"));
+            push_unique_clean(&mut allowed_exec_prefixes, home_path.join(".rustup"));
+            push_unique_clean(&mut allowed_exec_prefixes, home_path.join(".local"));
+        }
+    }
+    if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+        let p = PathBuf::from(cargo_home.trim());
+        if p.is_absolute() {
+            push_unique_clean(&mut allowed_write_prefixes, p.clone());
+            push_unique_clean(&mut allowed_exec_prefixes, p);
+        }
+    }
+    if let Ok(rustup_home) = std::env::var("RUSTUP_HOME") {
+        let p = PathBuf::from(rustup_home.trim());
+        if p.is_absolute() {
+            push_unique_clean(&mut allowed_exec_prefixes, p);
         }
     }
 
@@ -621,6 +642,12 @@ impl WorkerSandboxRunner {
 
         let mut effective = resolve_effective_policy(&ceiling, &desired_profile, &task_config)?;
 
+        // Monotonically clamp effective memlock_limit_kb to the process's actual hard RLIMIT_MEMLOCK
+        // so pre_exec setrlimit never fails with EPERM when a profile requests more than OS hard rlimit.
+        if let Some(hard_kb) = current_hard_memlock_kb() {
+            effective.memlock_limit_kb = effective.memlock_limit_kb.min(hard_kb).max(1);
+        }
+
         // Augment read_paths with minimal OS runtime read paths and active toolchain dirs within ceiling
         let mut runtime_reads: Vec<PathBuf> =
             RUNTIME_READ_PATHS.iter().map(PathBuf::from).collect();
@@ -647,6 +674,23 @@ impl WorkerSandboxRunner {
         // Ensure stage_dir is executable (cargo test binaries / build.rs) when within ceiling
         if path_matches_prefixes(stage_dir, &ceiling.allowed_exec_prefixes) {
             push_unique_clean(&mut effective.exec_paths, stage_dir.to_path_buf());
+        }
+
+        // Augment exec_paths with OS ELF dynamic linker / shared library dirs when binary execution
+        // is already permitted and those directories are readable under the host ceiling.
+        if !effective.exec_paths.is_empty() {
+            let allows_sys_bins = desired_profile.exec_paths.iter().any(|p| {
+                p == Path::new("/usr/bin") || p == Path::new("/bin") || p == Path::new("/usr")
+            });
+            for loader_dir in RUNTIME_LOADER_EXEC_PATHS {
+                let candidate = PathBuf::from(loader_dir);
+                if path_matches_prefixes(&candidate, &ceiling.allowed_exec_prefixes)
+                    || (allows_sys_bins
+                        && path_matches_prefixes(&candidate, &ceiling.allowed_read_prefixes))
+                {
+                    push_unique_clean(&mut effective.exec_paths, candidate);
+                }
+            }
         }
 
         // Final safeguard: never retain broad state roots or `.ssh` in stage write_paths
@@ -1190,5 +1234,47 @@ allow_spacemit_ai_thread: false
             r_canonical.ceiling_path,
             PathBuf::from("/tmp/canonical-ceiling.yml")
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_evaluate_policy_adds_runtime_loader_exec_paths_and_clamps_memlock() {
+        let dir = tempdir().unwrap();
+        let ceiling_path = dir.path().join("ceiling.yml");
+        let ceiling_yaml = format!(
+            r#"
+node_id: worker-node
+arch: x86_64
+allowed_backends: [Kernel]
+allowed_read_prefixes: [/]
+allowed_write_prefixes: [/tmp, {}]
+allowed_exec_prefixes: [/bin, /usr/bin, /usr/local/bin]
+allowed_egress_cidrs: []
+max_memlock_kb: 8388608
+max_cpu_cores: 4
+max_memory_mb: 8192
+max_pids: 256
+allow_spacemit_ai_thread: false
+"#,
+            dir.path().display(),
+        );
+        std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
+
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".into(),
+            "x86_64".into(),
+            ceiling_path,
+            dir.path().join("set_ai_thread"),
+        );
+
+        let effective = runner
+            .evaluate_policy(dir.path(), &SandboxConstraintSpec::default())
+            .expect("policy evaluation should succeed");
+
+        assert!(effective.exec_paths.contains(&PathBuf::from("/usr/lib")));
+        assert!(effective.exec_paths.contains(&PathBuf::from("/lib64")));
+        if let Some(hard_kb) = current_hard_memlock_kb() {
+            assert!(effective.memlock_limit_kb <= hard_kb);
+        }
     }
 }

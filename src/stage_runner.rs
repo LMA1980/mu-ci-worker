@@ -3084,7 +3084,7 @@ allow_spacemit_ai_thread: false
         };
 
         let res = runner.run_stage(&task, tx, None).await;
-        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
         assert_eq!(res.traceparent.as_deref(), Some(parent_tp));
         let span = res.child_span.expect("child span must be produced");
         assert_eq!(span.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
@@ -4400,23 +4400,44 @@ mod multi_arch_toolchain_tests {
     async fn test_stage_runner_prepares_kernel_sandbox_and_cgroup_lease() {
         let dir = tempdir().unwrap();
         let ceiling_path = dir.path().join("ceiling.yml");
+        let mut write_prefixes = vec!["/tmp".to_string(), dir.path().display().to_string()];
+        let mut exec_prefixes = vec![
+            "/bin".to_string(),
+            "/usr".to_string(),
+            "/opt".to_string(),
+            "/lib".to_string(),
+            "/lib64".to_string(),
+            "/usr/lib".to_string(),
+            "/usr/lib64".to_string(),
+            dir.path().display().to_string(),
+        ];
+        if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+            let trimmed = cargo_home.trim();
+            if trimmed.starts_with('/') {
+                write_prefixes.push(trimmed.to_string());
+                exec_prefixes.push(trimmed.to_string());
+            }
+        }
+        if let Ok(rustup_home) = std::env::var("RUSTUP_HOME") {
+            let trimmed = rustup_home.trim();
+            if trimmed.starts_with('/') {
+                exec_prefixes.push(trimmed.to_string());
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if trimmed.starts_with('/') {
+                let hp = std::path::PathBuf::from(trimmed);
+                write_prefixes.push(hp.join(".cargo").display().to_string());
+                exec_prefixes.push(hp.join(".cargo").display().to_string());
+                exec_prefixes.push(hp.join(".rustup").display().to_string());
+                exec_prefixes.push(hp.join(".local").display().to_string());
+            }
+        }
         let ceiling_yaml = format!(
-            r#"
-node_id: worker-node
-arch: x86_64
-allowed_backends: [Kernel]
-allowed_read_prefixes: [/]
-allowed_write_prefixes: [/tmp, {}]
-allowed_exec_prefixes: [/bin, /usr, /opt, {}]
-allowed_egress_cidrs: []
-max_memlock_kb: 65536
-max_cpu_cores: 4
-max_memory_mb: 8192
-max_pids: 512
-allow_spacemit_ai_thread: false
-"#,
-            dir.path().display(),
-            dir.path().display(),
+            "node_id: worker-node\narch: x86_64\nallowed_backends: [Kernel]\nallowed_read_prefixes: [/]\nallowed_write_prefixes: [{}]\nallowed_exec_prefixes: [{}]\nallowed_egress_cidrs: []\nmax_memlock_kb: 65536\nmax_cpu_cores: 4\nmax_memory_mb: 8192\nmax_pids: 512\nallow_spacemit_ai_thread: false\n",
+            write_prefixes.join(", "),
+            exec_prefixes.join(", "),
         );
         std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
 

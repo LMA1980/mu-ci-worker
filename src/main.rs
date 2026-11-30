@@ -71,6 +71,10 @@ pub fn build_worker_daemon_sandbox_spec(
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/bin"),
         PathBuf::from("/opt"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/lib64"),
     ];
     push_unique_abs_path(&mut exec_paths, config.workspace_dir.clone());
 
@@ -214,6 +218,7 @@ mod tests {
         assert!(spec
             .exec_paths
             .contains(&PathBuf::from("/var/lib/mu-ci-worker/workspace")));
+        assert!(spec.exec_paths.contains(&PathBuf::from("/usr/lib")));
         assert!(
             !spec
                 .write_paths
