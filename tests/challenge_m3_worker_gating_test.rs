@@ -18,6 +18,7 @@ fn make_test_config(max_slots: u32) -> WorkerConfig {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     }
 }
 
@@ -596,9 +597,16 @@ async fn test_challenge_7_e2e_worker_tunnel_dispatch_and_exclusivity() {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: Some("1.86.0".to_string()),
+        ..WorkerConfig::default()
     };
 
-    let worker = Arc::new(WorkerAgent::new(config));
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+        config.node_id.clone(),
+        config.arch.clone(),
+    )
+    .with_allow_default_ceiling(true)
+    .with_workspace_dir(config.workspace_dir.clone());
+    let worker = Arc::new(WorkerAgent::new(config).with_sandbox_runner(sandbox_runner));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     // Mock controller background task

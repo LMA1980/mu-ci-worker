@@ -9,11 +9,15 @@ repository = "https://github.com/LMA1980/mu-ci-worker"
 [dependencies]
 mu-ci-ipc = { git = "https://github.com/LMA1980/mu-ci-ipc.git", branch = "main" }
 mu-ci-tools = { git = "https://github.com/LMA1980/mu-ci-tools.git", branch = "main" }
-mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", branch = "main" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "198a89b8583163f38868a6081499355ee86708cd" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "fs", "io-util", "signal", "net"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,3 +32,4 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+rcgen = "0.14"

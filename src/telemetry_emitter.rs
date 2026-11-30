@@ -2,8 +2,9 @@
 //! granular test/benchmark (`TestCaseRunEntry`, `BenchmarkRunEntry`) Arrow batch emitter
 //! for local `MuObserve-collector` (`#30`–`#34`, `M3.048`–`M3.052`).
 
-use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -1121,12 +1122,15 @@ fn maybe_enrich<'a, T: Clone>(
 }
 
 /// Asynchronous client emitting `MUOB`-framed Apache Arrow telemetry batches to the local
-/// `MuObserve-collector` daemon.
+/// `MuObserve-collector` daemon (plaintext TCP / `http://127.0.0.1:4318` or `https://` mTLS).
 #[derive(Debug, Clone)]
 pub struct TelemetryEmitter {
     collector_addr: String,
     connect_timeout: Duration,
     parent_context: Option<ParentCiContext>,
+    tls_ca_path: Option<PathBuf>,
+    tls_cert_path: Option<PathBuf>,
+    tls_key_path: Option<PathBuf>,
 }
 
 impl Default for TelemetryEmitter {
@@ -1143,12 +1147,15 @@ impl TelemetryEmitter {
             collector_addr: collector_addr.into(),
             connect_timeout: Duration::from_millis(250),
             parent_context: None,
+            tls_ca_path: None,
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 
     /// Creates a [`TelemetryEmitter`] resolved from `MUOBSERVE_COLLECTOR_ADDR` or
     /// [`DEFAULT_COLLECTOR_MUOB_ADDR`], automatically wiring [`ParentCiContext::from_env()`]
-    /// when running inside a child CI stage.
+    /// and optional mTLS certificate paths when running inside a child CI stage.
     #[must_use]
     pub fn from_env() -> Self {
         let addr = std::env::var("MUOBSERVE_COLLECTOR_ADDR")
@@ -1156,7 +1163,69 @@ impl TelemetryEmitter {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_COLLECTOR_MUOB_ADDR.to_string());
-        Self::new(addr).with_parent_context(ParentCiContext::from_env())
+        let get_env = |k: &str| std::env::var(k).ok();
+        let is_file = |p: &Path| p.is_file();
+        let tls_ca_path = WorkerConfig::resolve_tls_path_with(
+            &[
+                "MUOBSERVE_TLS_CA",
+                "MU_CI_WORKER_TLS_CA",
+                "ACTION_RUNNER_TLS_CA",
+            ],
+            &[
+                "/etc/muobserve-collector/tls/ca.crt",
+                "/etc/mu-ci-worker/tls/ca.crt",
+                "/etc/action-runner/tls/ca.crt",
+            ],
+            &get_env,
+            &is_file,
+        );
+        let tls_cert_path = WorkerConfig::resolve_tls_path_with(
+            &[
+                "MUOBSERVE_TLS_CERT",
+                "MU_CI_WORKER_TLS_CERT",
+                "ACTION_RUNNER_TLS_CERT",
+            ],
+            &[
+                "/etc/muobserve-collector/tls/client.crt",
+                "/etc/mu-ci-worker/tls/client.crt",
+                "/etc/mu-ci-worker/tls/worker.crt",
+                "/etc/action-runner/tls/client.crt",
+            ],
+            &get_env,
+            &is_file,
+        );
+        let tls_key_path = WorkerConfig::resolve_tls_path_with(
+            &[
+                "MUOBSERVE_TLS_KEY",
+                "MU_CI_WORKER_TLS_KEY",
+                "ACTION_RUNNER_TLS_KEY",
+            ],
+            &[
+                "/etc/muobserve-collector/tls/client.key",
+                "/etc/mu-ci-worker/tls/client.key",
+                "/etc/mu-ci-worker/tls/worker.key",
+                "/etc/action-runner/tls/client.key",
+            ],
+            &get_env,
+            &is_file,
+        );
+        Self::new(addr)
+            .with_parent_context(ParentCiContext::from_env())
+            .with_tls(tls_ca_path, tls_cert_path, tls_key_path)
+    }
+
+    /// Configures TLS CA and optional client identity paths for `https://` / `tls://` mTLS emission.
+    #[must_use]
+    pub fn with_tls(
+        mut self,
+        tls_ca_path: Option<PathBuf>,
+        tls_cert_path: Option<PathBuf>,
+        tls_key_path: Option<PathBuf>,
+    ) -> Self {
+        self.tls_ca_path = tls_ca_path;
+        self.tls_cert_path = tls_cert_path;
+        self.tls_key_path = tls_key_path;
+        self
     }
 
     /// Attaches or clears an explicit [`ParentCiContext`] for telemetry attribution.
@@ -1305,41 +1374,103 @@ impl TelemetryEmitter {
         }
     }
 
-    async fn send_muob_frames(&self, frames: &[(u16, u32, Vec<u8>)]) -> Result<u64, String> {
-        let addr_str = self
-            .collector_addr
-            .trim()
-            .trim_start_matches("tcp://")
-            .trim_start_matches("http://");
-        let addr: SocketAddr = addr_str
-            .parse()
-            .map_err(|e| format!("Invalid collector socket address '{addr_str}': {e}"))?;
-
-        let mut stream = timeout(self.connect_timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| format!("Connect timeout to MuObserve-collector at {addr}"))?
-            .map_err(|e| format!("Failed to connect to MuObserve-collector at {addr}: {e}"))?;
-
+    async fn write_muob_frames_over_stream<S>(
+        &self,
+        stream: &mut S,
+        frames: &[(u16, u32, Vec<u8>)],
+    ) -> Result<u64, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let mut sent_count = 0u64;
         for (msg_type, flags, payload) in frames {
             let seq = EMITTER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let len = u32::try_from(payload.len()).map_err(|_| "Frame payload exceeds u32::MAX")?;
             let header = IpcHeader::new(*msg_type, len, *flags, seq);
 
-            timeout(
-                self.connect_timeout,
-                write_frame(&mut stream, &header, payload),
-            )
-            .await
-            .map_err(|_| "Write timeout to MuObserve-collector".to_string())?
-            .map_err(|e| format!("Write error to MuObserve-collector: {e}"))?;
+            timeout(self.connect_timeout, write_frame(stream, &header, payload))
+                .await
+                .map_err(|_| "Write timeout to MuObserve-collector".to_string())?
+                .map_err(|e| format!("Write error to MuObserve-collector: {e}"))?;
 
             // Read optional WalBatchAck if collector sends one back immediately
-            let _ = timeout(Duration::from_millis(50), read_frame(&mut stream)).await;
+            let _ = timeout(Duration::from_millis(50), read_frame(stream)).await;
             sent_count += 1;
         }
-
         Ok(sent_count)
+    }
+
+    async fn send_muob_frames(&self, frames: &[(u16, u32, Vec<u8>)]) -> Result<u64, String> {
+        let raw = self.collector_addr.trim();
+        let lower = raw.to_ascii_lowercase();
+        let is_tls = lower.starts_with("https://")
+            || lower.starts_with("tls://")
+            || lower.starts_with("muob+tls://");
+
+        let stripped = if let Some(rest) = raw.strip_prefix("https://") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix("HTTPS://") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix("tls://") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix("muob+tls://") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix("http://") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix("tcp://") {
+            rest
+        } else {
+            raw
+        };
+        let authority = stripped.split('/').next().unwrap_or(stripped).trim();
+        if authority.is_empty() {
+            return Err(format!(
+                "Invalid collector address '{}'",
+                self.collector_addr
+            ));
+        }
+
+        let mut tcp_stream = timeout(self.connect_timeout, TcpStream::connect(authority))
+            .await
+            .map_err(|_| format!("Connect timeout to MuObserve-collector at {authority}"))?
+            .map_err(|e| format!("Failed to connect to MuObserve-collector at {authority}: {e}"))?;
+
+        if is_tls {
+            let host = if let Some(rest) = authority.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(authority).to_string()
+            } else {
+                authority
+                    .rsplit_once(':')
+                    .map(|(h, _)| h)
+                    .unwrap_or(authority)
+                    .to_string()
+            };
+            let server_name = rustls_pki_types::ServerName::try_from(host.clone())
+                .map_err(|_| format!("Invalid TLS server name '{host}'"))?
+                .to_owned();
+            let tls_cfg = crate::config::build_rustls_client_config(
+                self.tls_ca_path.as_deref(),
+                self.tls_cert_path.as_deref(),
+                self.tls_key_path.as_deref(),
+                self.tls_cert_path.is_some() || self.tls_key_path.is_some(),
+            )?;
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+            let mut tls_stream = timeout(
+                self.connect_timeout,
+                connector.connect(server_name, tcp_stream),
+            )
+            .await
+            .map_err(|_| format!("TLS handshake timeout to MuObserve-collector at {authority}"))?
+            .map_err(|e| {
+                format!("TLS handshake failed to MuObserve-collector at {authority}: {e}")
+            })?;
+            return self
+                .write_muob_frames_over_stream(&mut tls_stream, frames)
+                .await;
+        }
+
+        self.write_muob_frames_over_stream(&mut tcp_stream, frames)
+            .await
     }
 }
 
@@ -1365,6 +1496,7 @@ mod tests {
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         }
     }
 
@@ -2327,5 +2459,111 @@ mod tests {
         let direct_benches =
             decode_benchmark_run_batch(&batches[1][3].1).expect("decode direct benches");
         assert_eq!(direct_benches, vec![raw_bench]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_telemetry_emitter_https_mtls_and_local_http_preserved() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use rustls::server::WebPkiClientVerifier;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&srv_key, &ca_issuer)
+            .unwrap();
+
+        let cli_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_cert = CertificateParams::new(vec!["worker-1.example.internal".to_string()])
+            .unwrap()
+            .signed_by(&cli_key, &ca_issuer)
+            .unwrap();
+
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&key_path, cli_key.serialize_pem()).unwrap();
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
+            .build()
+            .unwrap();
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(srv_cert.der().to_vec())],
+            PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_port = listener.local_addr().unwrap().port();
+
+        let srv_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let (hdr, payload) = read_frame(&mut tls).await.unwrap();
+            (hdr.msg_type, payload.len())
+        });
+
+        let emitter = TelemetryEmitter::new(format!("https://localhost:{tls_port}"))
+            .with_timeout(Duration::from_secs(3))
+            .with_tls(Some(ca_path), Some(cert_path), Some(key_path));
+
+        let span = OtelSpanEntry {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: "00f067aa0ba902b7".into(),
+            parent_span_id: None,
+            service_name: "mu-ci-worker".into(),
+            node_id: "worker-test".into(),
+            span_name: "stage.mtls".into(),
+            span_kind: "INTERNAL".into(),
+            start_time_unix_nano: 1,
+            end_time_unix_nano: 2,
+            duration_ns: 1,
+            status_code: "OK".into(),
+            status_message: None,
+            attributes_json: "{}".into(),
+        };
+        let sent = emitter
+            .emit_spans(std::slice::from_ref(&span))
+            .await
+            .unwrap();
+        assert_eq!(sent, 1);
+        let (msg_type, len) = srv_task.await.unwrap();
+        assert_eq!(msg_type, MSG_TYPE_ARROW_OTEL_SPANS);
+        assert!(len > 0);
+
+        // Plaintext http://127.0.0.1:<port> transport remains preserved
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let plain_task = tokio::spawn(async move {
+            let (mut tcp, _) = plain_listener.accept().await.unwrap();
+            let (hdr, _) = read_frame(&mut tcp).await.unwrap();
+            hdr.msg_type
+        });
+        let plain_emitter = TelemetryEmitter::new(format!("http://{plain_addr}"))
+            .with_timeout(Duration::from_secs(2));
+        assert_eq!(plain_emitter.emit_spans(&[span]).await.unwrap(), 1);
+        assert_eq!(plain_task.await.unwrap(), MSG_TYPE_ARROW_OTEL_SPANS);
     }
 }

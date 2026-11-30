@@ -1,5 +1,90 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{info, warn};
+
+/// Build a fresh `rustls::ClientConfig` from PEM CA, client certificate chain, and client private key.
+///
+/// Reads all PEM files directly from disk per call so certificate rotations take effect on the next
+/// connection without restarting the daemon. Fails closed when `require_mtls` is `true` and any
+/// of `ca_path`, `cert_path`, or `key_path` is missing or invalid, or when only one of `cert_path`
+/// / `key_path` is provided.
+pub fn build_rustls_client_config(
+    ca_path: Option<&Path>,
+    cert_path: Option<&Path>,
+    key_path: Option<&Path>,
+    require_mtls: bool,
+) -> Result<rustls::ClientConfig, String> {
+    if require_mtls && (ca_path.is_none() || cert_path.is_none() || key_path.is_none()) {
+        return Err(
+            "mTLS is required (require_mtls=true) but TLS CA, client cert, or client key path is missing"
+                .to_string(),
+        );
+    }
+
+    let ca_file = ca_path.ok_or_else(|| "TLS CA path is missing".to_string())?;
+    let ca_bytes = std::fs::read(ca_file)
+        .map_err(|e| format!("Failed to read TLS CA bundle '{}': {e}", ca_file.display()))?;
+    let mut ca_reader = std::io::BufReader::new(ca_bytes.as_slice());
+    let ca_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut ca_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to parse TLS CA bundle '{}': {e}", ca_file.display()))?;
+    if ca_certs.is_empty() {
+        return Err(format!(
+            "No CA certificates found in '{}'",
+            ca_file.display()
+        ));
+    }
+
+    let mut root_store = rustls::RootCertStore::empty();
+    for cert in ca_certs {
+        root_store
+            .add(cert)
+            .map_err(|e| format!("Invalid CA certificate in '{}': {e}", ca_file.display()))?;
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to initialize rustls protocol versions: {e}"))?
+        .with_root_certificates(root_store);
+
+    match (cert_path, key_path) {
+        (Some(cert), Some(key)) => {
+            let cert_bytes = std::fs::read(cert)
+                .map_err(|e| format!("Failed to read TLS client cert '{}': {e}", cert.display()))?;
+            let mut cert_reader = std::io::BufReader::new(cert_bytes.as_slice());
+            let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+                rustls_pemfile::certs(&mut cert_reader)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        format!("Failed to parse TLS client cert '{}': {e}", cert.display())
+                    })?;
+            if certs.is_empty() {
+                return Err(format!(
+                    "No client certificates found in '{}'",
+                    cert.display()
+                ));
+            }
+
+            let key_bytes = std::fs::read(key)
+                .map_err(|e| format!("Failed to read TLS client key '{}': {e}", key.display()))?;
+            let mut key_reader = std::io::BufReader::new(key_bytes.as_slice());
+            let private_key = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| format!("Failed to parse TLS client key '{}': {e}", key.display()))?
+                .ok_or_else(|| format!("No private key found in '{}'", key.display()))?;
+
+            builder
+                .with_client_auth_cert(certs, private_key)
+                .map_err(|e| format!("Failed to configure TLS client auth identity: {e}"))
+        }
+        (Some(_), None) | (None, Some(_)) => Err(
+            "Both TLS client certificate path and private key path must be provided together"
+                .to_string(),
+        ),
+        (None, None) => Ok(builder.with_no_client_auth()),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -14,6 +99,32 @@ pub struct WorkerConfig {
     pub use_btrfs: bool,
     pub isolation_mode: IsolationMode,
     pub rust_semver: Option<String>,
+    pub tls_ca_path: Option<PathBuf>,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub require_mtls: bool,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            controller_url: "ws://127.0.0.1:8000/api/cluster/tunnel".to_string(),
+            cluster_token: "action-runner-default-cluster-token".to_string(),
+            node_id: "worker-node".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            tags: vec!["linux".to_string()],
+            max_slots: 1,
+            workspace_dir: PathBuf::from("/var/lib/mu-ci-worker/workspace"),
+            toolchains: vec!["system".to_string()],
+            use_btrfs: false,
+            isolation_mode: IsolationMode::None,
+            rust_semver: None,
+            tls_ca_path: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            require_mtls: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +221,37 @@ impl WorkerConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::load_with_env_and_probe(get_env, |p| p.is_file())
+    }
+
+    /// Resolve a TLS file path from env vars first, falling back to the first existing path on disk.
+    pub(crate) fn resolve_tls_path_with<F, P>(
+        vars: &[&str],
+        fallback_paths: &[&str],
+        get_env: &F,
+        is_file: &P,
+    ) -> Option<PathBuf>
+    where
+        F: Fn(&str) -> Option<String>,
+        P: Fn(&Path) -> bool,
+    {
+        if let Some(raw) = first_non_empty_in(vars, get_env) {
+            return Some(PathBuf::from(raw));
+        }
+        for candidate in fallback_paths {
+            let p = Path::new(candidate);
+            if is_file(p) {
+                return Some(p.to_path_buf());
+            }
+        }
+        None
+    }
+
+    pub fn load_with_env_and_probe<F, P>(get_env: F, is_file: P) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+        P: Fn(&Path) -> bool,
+    {
         let controller_url = first_non_empty_in(
             &[
                 "MU_CI_WORKER_CONTROLLER_URL",
@@ -195,6 +337,44 @@ impl WorkerConfig {
 
         let rust_semver = Self::probe_rustc_semver_with_env(&get_env);
 
+        let tls_ca_path = Self::resolve_tls_path_with(
+            &["MU_CI_WORKER_TLS_CA", "ACTION_RUNNER_TLS_CA"],
+            &[
+                "/etc/mu-ci-worker/tls/ca.crt",
+                "/etc/action-runner/tls/ca.crt",
+            ],
+            &get_env,
+            &is_file,
+        );
+        let tls_cert_path = Self::resolve_tls_path_with(
+            &["MU_CI_WORKER_TLS_CERT", "ACTION_RUNNER_TLS_CERT"],
+            &[
+                "/etc/mu-ci-worker/tls/client.crt",
+                "/etc/mu-ci-worker/tls/worker.crt",
+                "/etc/action-runner/tls/client.crt",
+                "/etc/action-runner/tls/worker.crt",
+            ],
+            &get_env,
+            &is_file,
+        );
+        let tls_key_path = Self::resolve_tls_path_with(
+            &["MU_CI_WORKER_TLS_KEY", "ACTION_RUNNER_TLS_KEY"],
+            &[
+                "/etc/mu-ci-worker/tls/client.key",
+                "/etc/mu-ci-worker/tls/worker.key",
+                "/etc/action-runner/tls/client.key",
+                "/etc/action-runner/tls/worker.key",
+            ],
+            &get_env,
+            &is_file,
+        );
+        let require_mtls = first_non_empty_in(
+            &["MU_CI_WORKER_REQUIRE_MTLS", "ACTION_RUNNER_REQUIRE_MTLS"],
+            &get_env,
+        )
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false);
+
         let cfg = Self {
             controller_url,
             cluster_token,
@@ -207,6 +387,10 @@ impl WorkerConfig {
             use_btrfs,
             isolation_mode,
             rust_semver,
+            tls_ca_path,
+            tls_cert_path,
+            tls_key_path,
+            require_mtls,
         };
 
         info!(
@@ -218,6 +402,9 @@ impl WorkerConfig {
             toolchains = ?cfg.toolchains,
             rust_semver = ?cfg.rust_semver,
             btrfs = cfg.use_btrfs,
+            require_mtls = cfg.require_mtls,
+            tls_ca = ?cfg.tls_ca_path,
+            tls_cert = ?cfg.tls_cert_path,
             "Loaded mu-ci-worker configuration"
         );
 
@@ -1875,5 +2062,123 @@ mod toolchain_discovery_tests {
         assert!(detected.contains(&"gcc-17-native".to_string()));
         assert!(detected.contains(&"gcc-17-aarch64".to_string()));
         assert!(!detected.contains(&"gcc-17-x86_64".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_tls_path_with_miri_safe() {
+        use std::path::Path;
+        let mut env_map: std::collections::HashMap<&str, String> = Default::default();
+        let disk: HashSet<&str> = ["/etc/action-runner/tls/ca.crt"].into_iter().collect();
+
+        let fallback = WorkerConfig::resolve_tls_path_with(
+            &["MU_CI_WORKER_TLS_CA", "ACTION_RUNNER_TLS_CA"],
+            &[
+                "/etc/mu-ci-worker/tls/ca.crt",
+                "/etc/action-runner/tls/ca.crt",
+            ],
+            &|k| env_map.get(k).cloned(),
+            &|p: &Path| disk.contains(p.to_str().unwrap_or("")),
+        );
+        assert_eq!(fallback, Some("/etc/action-runner/tls/ca.crt".into()));
+
+        env_map.insert("ACTION_RUNNER_TLS_CA", "/custom/legacy/ca.crt".into());
+        env_map.insert("MU_CI_WORKER_TLS_CA", "/custom/mu/ca.crt".into());
+        let env_win = WorkerConfig::resolve_tls_path_with(
+            &["MU_CI_WORKER_TLS_CA", "ACTION_RUNNER_TLS_CA"],
+            &["/etc/mu-ci-worker/tls/ca.crt"],
+            &|k| env_map.get(k).cloned(),
+            &|_: &Path| true,
+        );
+        assert_eq!(env_win, Some("/custom/mu/ca.crt".into()));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_tls_config_precedence_and_disk_fallback() {
+        use std::path::Path;
+        let mut env_map: std::collections::HashMap<&str, String> = Default::default();
+        let disk_legacy: HashSet<&str> = [
+            "/etc/action-runner/tls/ca.crt",
+            "/etc/action-runner/tls/worker.crt",
+            "/etc/action-runner/tls/worker.key",
+        ]
+        .into_iter()
+        .collect();
+
+        let cfg_legacy_disk = WorkerConfig::load_with_env_and_probe(
+            |k| env_map.get(k).cloned(),
+            |p| disk_legacy.contains(p.to_str().unwrap_or("")),
+        );
+        assert_eq!(
+            cfg_legacy_disk.tls_ca_path,
+            Some("/etc/action-runner/tls/ca.crt".into())
+        );
+        assert_eq!(
+            cfg_legacy_disk.tls_cert_path,
+            Some("/etc/action-runner/tls/worker.crt".into())
+        );
+        assert_eq!(
+            cfg_legacy_disk.tls_key_path,
+            Some("/etc/action-runner/tls/worker.key".into())
+        );
+        assert!(!cfg_legacy_disk.require_mtls);
+
+        let disk_both: HashSet<&str> = [
+            "/etc/mu-ci-worker/tls/ca.crt",
+            "/etc/mu-ci-worker/tls/client.crt",
+            "/etc/mu-ci-worker/tls/client.key",
+            "/etc/action-runner/tls/ca.crt",
+            "/etc/action-runner/tls/client.crt",
+            "/etc/action-runner/tls/client.key",
+        ]
+        .into_iter()
+        .collect();
+        let cfg_mu_disk = WorkerConfig::load_with_env_and_probe(
+            |k| env_map.get(k).cloned(),
+            |p| disk_both.contains(p.to_str().unwrap_or("")),
+        );
+        assert_eq!(
+            cfg_mu_disk.tls_ca_path,
+            Some("/etc/mu-ci-worker/tls/ca.crt".into())
+        );
+        assert_eq!(
+            cfg_mu_disk.tls_cert_path,
+            Some("/etc/mu-ci-worker/tls/client.crt".into())
+        );
+        assert_eq!(
+            cfg_mu_disk.tls_key_path,
+            Some("/etc/mu-ci-worker/tls/client.key".into())
+        );
+
+        env_map.insert("ACTION_RUNNER_TLS_CA", "/custom/legacy/ca.pem".into());
+        env_map.insert("ACTION_RUNNER_TLS_CERT", "/custom/legacy/cert.pem".into());
+        env_map.insert("ACTION_RUNNER_TLS_KEY", "/custom/legacy/key.pem".into());
+        env_map.insert("ACTION_RUNNER_REQUIRE_MTLS", "true".into());
+        let cfg_legacy_env =
+            WorkerConfig::load_with_env_and_probe(|k| env_map.get(k).cloned(), |_: &Path| false);
+        assert_eq!(
+            cfg_legacy_env.tls_ca_path,
+            Some("/custom/legacy/ca.pem".into())
+        );
+        assert_eq!(
+            cfg_legacy_env.tls_cert_path,
+            Some("/custom/legacy/cert.pem".into())
+        );
+        assert_eq!(
+            cfg_legacy_env.tls_key_path,
+            Some("/custom/legacy/key.pem".into())
+        );
+        assert!(cfg_legacy_env.require_mtls);
+
+        env_map.insert("MU_CI_WORKER_TLS_CA", "/custom/mu/ca.pem".into());
+        env_map.insert("MU_CI_WORKER_TLS_CERT", "/custom/mu/cert.pem".into());
+        env_map.insert("MU_CI_WORKER_TLS_KEY", "/custom/mu/key.pem".into());
+        env_map.insert("MU_CI_WORKER_REQUIRE_MTLS", "0".into());
+        let cfg_mu_env =
+            WorkerConfig::load_with_env_and_probe(|k| env_map.get(k).cloned(), |_: &Path| false);
+        assert_eq!(cfg_mu_env.tls_ca_path, Some("/custom/mu/ca.pem".into()));
+        assert_eq!(cfg_mu_env.tls_cert_path, Some("/custom/mu/cert.pem".into()));
+        assert_eq!(cfg_mu_env.tls_key_path, Some("/custom/mu/key.pem".into()));
+        assert!(!cfg_mu_env.require_mtls);
     }
 }

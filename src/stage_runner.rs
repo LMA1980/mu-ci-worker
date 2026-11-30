@@ -3,6 +3,10 @@ use mu_ci_ipc::{
     encode_log_batch, LogEntry, SccacheMode, SecurityGrantDenied, StageDispatchTask,
     TypedTaskInvocation,
 };
+use mu_ci_isolation::{
+    CgroupEnforcementMode, CgroupLease, IsolationBackend, KernelSandbox,
+    SandboxBackendKind as MuBackendKind,
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -589,21 +593,60 @@ fn build_worker_tool_registry() -> mu_ci_tools::ToolRegistry {
     registry
 }
 
+fn enforce_task_sandbox_from_env() -> bool {
+    crate::config::first_non_empty_env(&[
+        "MU_CI_WORKER_ENFORCE_TASK_SANDBOX",
+        "ACTION_RUNNER_ENFORCE_TASK_SANDBOX",
+    ])
+    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    .unwrap_or(cfg!(target_os = "linux"))
+}
+
+fn cgroup_enforcement_mode_from_env() -> CgroupEnforcementMode {
+    let required = crate::config::first_non_empty_env(&[
+        "MU_CI_WORKER_REQUIRE_CGROUP",
+        "ACTION_RUNNER_REQUIRE_CGROUP",
+    ])
+    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    .unwrap_or(false);
+    if required {
+        CgroupEnforcementMode::Required
+    } else {
+        CgroupEnforcementMode::BestEffortWithRlimitFallback
+    }
+}
+
 impl StageRunner {
     pub fn new(config: WorkerConfig) -> Self {
-        let sandbox_runner = WorkerSandboxRunner::new(config.node_id.clone(), config.arch.clone());
+        let sandbox_runner = WorkerSandboxRunner::new(config.node_id.clone(), config.arch.clone())
+            .with_workspace_dir(config.workspace_dir.clone());
+        let telemetry_emitter = TelemetryEmitter::from_env().with_tls(
+            config.tls_ca_path.clone(),
+            config.tls_cert_path.clone(),
+            config.tls_key_path.clone(),
+        );
         Self {
             config,
             sandbox_runner,
-            telemetry_emitter: TelemetryEmitter::from_env(),
+            telemetry_emitter,
         }
     }
 
     pub fn with_sandbox_runner(config: WorkerConfig, sandbox_runner: WorkerSandboxRunner) -> Self {
+        let sandbox_runner = if sandbox_runner.workspace_dir.is_none() {
+            sandbox_runner.with_workspace_dir(config.workspace_dir.clone())
+        } else {
+            sandbox_runner
+        };
+        let telemetry_emitter = TelemetryEmitter::from_env().with_tls(
+            config.tls_ca_path.clone(),
+            config.tls_cert_path.clone(),
+            config.tls_key_path.clone(),
+        );
         Self {
             config,
             sandbox_runner,
-            telemetry_emitter: TelemetryEmitter::from_env(),
+            telemetry_emitter,
         }
     }
 
@@ -863,6 +906,7 @@ impl StageRunner {
     async fn execute_tool_process(
         &self,
         mut cmd: Command,
+        mut cgroup_lease: Option<CgroupLease>,
         adapter: &dyn mu_ci_tools::ToolAdapter,
         task: &StageDispatchTask,
         inv: &TypedTaskInvocation,
@@ -882,6 +926,9 @@ impl StageRunner {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if let Some(ref mut lease) = cgroup_lease {
+                    let _ = lease.kill_and_cleanup();
+                }
                 let err_msg = format!(
                     "Failed to spawn tool process '{}' ({:?}): {}",
                     inv.tool_name, argv, e
@@ -892,6 +939,11 @@ impl StageRunner {
         };
 
         let pid = child.id().unwrap_or(0);
+        if pid > 0 {
+            if let Some(ref lease) = cgroup_lease {
+                let _ = lease.attach_pid(pid);
+            }
+        }
         if let Some(tx) = started_tx.take() {
             let _ = tx.send(pid);
         }
@@ -997,6 +1049,9 @@ impl StageRunner {
 
         match wait_outcome {
             ChildWaitOutcome::Finished(Ok(status)) => {
+                if let Some(ref mut lease) = cgroup_lease {
+                    let _ = lease.kill_and_cleanup();
+                }
                 let (stdout_bytes, stderr_bytes) = drain_stdio_after_termination(
                     out_handle,
                     err_handle,
@@ -1027,6 +1082,9 @@ impl StageRunner {
             }
             ChildWaitOutcome::Finished(Err(e)) => {
                 terminate_child_process_group(&mut child, pid).await;
+                if let Some(ref mut lease) = cgroup_lease {
+                    let _ = lease.kill_and_cleanup();
+                }
                 let (stdout_bytes, stderr_bytes) = drain_stdio_after_termination(
                     out_handle,
                     err_handle,
@@ -1056,6 +1114,9 @@ impl StageRunner {
             }
             ChildWaitOutcome::TimedOut => {
                 terminate_child_process_group(&mut child, pid).await;
+                if let Some(ref mut lease) = cgroup_lease {
+                    let _ = lease.kill_and_cleanup();
+                }
                 let (stdout_bytes, stderr_bytes) = drain_stdio_after_termination(
                     out_handle,
                     err_handle,
@@ -1088,6 +1149,9 @@ impl StageRunner {
             }
             ChildWaitOutcome::Cancelled(reason) => {
                 terminate_child_process_group(&mut child, pid).await;
+                if let Some(ref mut lease) = cgroup_lease {
+                    let _ = lease.kill_and_cleanup();
+                }
                 let (stdout_bytes, stderr_bytes) = drain_stdio_after_termination(
                     out_handle,
                     err_handle,
@@ -1347,7 +1411,7 @@ impl StageRunner {
                 }
             };
 
-            let _plan = match self.sandbox_runner.build_execution_plan(&effective, &argv) {
+            let plan = match self.sandbox_runner.build_execution_plan(&effective, &argv) {
                 Ok(p) => p,
                 Err(err) => {
                     let (denied, msg) = WorkerSandboxRunner::handle_security_violation(task, &err);
@@ -1368,20 +1432,6 @@ impl StageRunner {
                         .await;
                 }
             };
-
-            // Conditional /proc/set_ai_thread registration
-            let _ = self
-                .sandbox_runner
-                .apply_thread_registration_if_needed(&effective);
-
-            trace_session.record_sandbox_setup_ns(sandbox_step_start.elapsed().as_nanos() as u64);
-
-            // 6. Direct execution: spawn Command::new(&argv[0]).args(&argv[1..])
-            // Zero shell wrapper (-c)! Direct process invocation
-            let mut cmd = Command::new(&argv[0]);
-            if argv.len() > 1 {
-                cmd.args(&argv[1..]);
-            }
 
             let task_wd = match validate_and_resolve_working_dir(
                 stage_dir,
@@ -1408,10 +1458,83 @@ impl StageRunner {
                 }
             };
 
-            cmd.current_dir(&task_wd);
-
+            // 6. Direct execution: prepare std::process::Command via KernelSandbox + CgroupLease
+            // Zero shell wrapper (-c)! Child pre_exec handles /proc/set_ai_thread, affinity,
+            // namespaces, Landlock, seccomp-BPF, and cgroup attachment.
+            let mut std_cmd = std::process::Command::new(&argv[0]);
+            if argv.len() > 1 {
+                std_cmd.args(&argv[1..]);
+            }
+            std_cmd.current_dir(&task_wd);
             #[cfg(unix)]
-            cmd.process_group(0);
+            {
+                use std::os::unix::process::CommandExt;
+                std_cmd.process_group(0);
+            }
+
+            let cgroup_lease = if enforce_task_sandbox_from_env() {
+                match plan.backend {
+                    MuBackendKind::Kernel => {
+                        let cgroup_mode = cgroup_enforcement_mode_from_env();
+                        let kernel_sandbox = KernelSandbox::with_proc_ai_thread_path(
+                            &self.sandbox_runner.proc_ai_thread_path,
+                        );
+                        match kernel_sandbox.prepare_std_command(&mut std_cmd, &plan, cgroup_mode) {
+                            Ok(lease) => lease,
+                            Err(err) => {
+                                let (denied, msg) =
+                                    WorkerSandboxRunner::handle_security_violation(task, &err);
+                                let duration_secs =
+                                    (Utc::now() - start_time).num_seconds().max(0) as u64;
+                                return self
+                                    .finalize_stage_failure(
+                                        stage_dir,
+                                        &trace_session,
+                                        StageSpanOutcome::InfraFailure,
+                                        126,
+                                        duration_secs,
+                                        0,
+                                        msg,
+                                        Some(denied),
+                                        all_test_runs,
+                                        all_bench_runs,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    MuBackendKind::Hypervisor => {
+                        let hypervisor = mu_ci_isolation::HypervisorSandbox::new();
+                        if let Err(err) = hypervisor.validate_host_support(&effective) {
+                            let (denied, msg) =
+                                WorkerSandboxRunner::handle_security_violation(task, &err);
+                            let duration_secs =
+                                (Utc::now() - start_time).num_seconds().max(0) as u64;
+                            return self
+                                .finalize_stage_failure(
+                                    stage_dir,
+                                    &trace_session,
+                                    StageSpanOutcome::InfraFailure,
+                                    126,
+                                    duration_secs,
+                                    0,
+                                    msg,
+                                    Some(denied),
+                                    all_test_runs,
+                                    all_bench_runs,
+                                )
+                                .await;
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            trace_session.record_sandbox_setup_ns(sandbox_step_start.elapsed().as_nanos() as u64);
+
+            let mut cmd = Command::from(std_cmd);
 
             // Environment Setup
             self.apply_stage_base_env(&mut cmd, task, inv, &trace_session, build_jobs);
@@ -1426,6 +1549,9 @@ impl StageRunner {
             }
 
             if let Err(sccache_err) = self.apply_sccache_env(&mut cmd, task, inv) {
+                if let Some(mut lease) = cgroup_lease {
+                    let _ = lease.kill_and_cleanup();
+                }
                 error!(
                     job_id = %task.job_id,
                     stage_id = %task.stage_id,
@@ -1452,6 +1578,7 @@ impl StageRunner {
             match self
                 .execute_tool_process(
                     cmd,
+                    cgroup_lease,
                     adapter,
                     task,
                     inv,
@@ -2593,6 +2720,7 @@ mod tests {
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let (tx, _rx) = mpsc::channel(10);
@@ -2676,6 +2804,7 @@ mod tests {
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let (tx, _rx) = mpsc::channel(10);
@@ -2751,6 +2880,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
 
         let runner = StageRunner::with_sandbox_runner(config, sandbox_runner);
@@ -2819,6 +2949,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let (tx, _rx) = mpsc::channel(10);
@@ -2911,9 +3042,15 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
-        let runner = StageRunner::new(config)
-            .with_telemetry_emitter(TelemetryEmitter::new(collector_addr.to_string()));
+        let runner = StageRunner::with_sandbox_runner(
+            config.clone(),
+            WorkerSandboxRunner::new(config.node_id.clone(), config.arch.clone())
+                .with_allow_default_ceiling(true)
+                .with_workspace_dir(config.workspace_dir.clone()),
+        )
+        .with_telemetry_emitter(TelemetryEmitter::new(collector_addr.to_string()));
         let (tx, mut rx) = mpsc::channel(32);
 
         let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -2947,7 +3084,7 @@ allow_spacemit_ai_thread: false
         };
 
         let res = runner.run_stage(&task, tx, None).await;
-        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
         assert_eq!(res.traceparent.as_deref(), Some(parent_tp));
         let span = res.child_span.expect("child span must be produced");
         assert_eq!(span.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
@@ -3003,6 +3140,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let cross_runner = StageRunner::new(cross_cfg);
 
@@ -3108,6 +3246,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(cfg);
         let sccache_path = Path::new("/usr/local/bin/sccache");
@@ -3462,6 +3601,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let task = StageDispatchTask {
@@ -3517,6 +3657,7 @@ allow_spacemit_ai_thread: false
         let outcome = runner
             .execute_tool_process(
                 cmd,
+                None,
                 &adapter,
                 &task,
                 inv,
@@ -3628,6 +3769,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let task = StageDispatchTask {
@@ -3695,6 +3837,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let task = StageDispatchTask {
@@ -3756,6 +3899,7 @@ allow_spacemit_ai_thread: false
         let res = runner
             .execute_tool_process(
                 cmd,
+                None,
                 &adapter,
                 &task,
                 inv,
@@ -3794,6 +3938,7 @@ allow_spacemit_ai_thread: false
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(config);
         let task = StageDispatchTask {
@@ -4018,6 +4163,7 @@ mod multi_arch_toolchain_tests {
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         (StageRunner::new(cfg), dir)
     }
@@ -4164,6 +4310,7 @@ mod multi_arch_toolchain_tests {
             use_btrfs: false,
             isolation_mode: IsolationMode::None,
             rust_semver: None,
+            ..WorkerConfig::default()
         };
         let runner = StageRunner::new(cfg);
 
@@ -4246,5 +4393,90 @@ mod multi_arch_toolchain_tests {
             envs.get("GITHUB_SHA").map(String::as_str),
             Some("abc1234def5678")
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_stage_runner_prepares_kernel_sandbox_and_cgroup_lease() {
+        let dir = tempdir().unwrap();
+        let ceiling_path = dir.path().join("ceiling.yml");
+        let mut write_prefixes = vec!["/tmp".to_string(), dir.path().display().to_string()];
+        let mut exec_prefixes = vec![
+            "/bin".to_string(),
+            "/usr".to_string(),
+            "/opt".to_string(),
+            "/lib".to_string(),
+            "/lib64".to_string(),
+            "/usr/lib".to_string(),
+            "/usr/lib64".to_string(),
+            dir.path().display().to_string(),
+        ];
+        if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+            let trimmed = cargo_home.trim();
+            if trimmed.starts_with('/') {
+                write_prefixes.push(trimmed.to_string());
+                exec_prefixes.push(trimmed.to_string());
+            }
+        }
+        if let Ok(rustup_home) = std::env::var("RUSTUP_HOME") {
+            let trimmed = rustup_home.trim();
+            if trimmed.starts_with('/') {
+                exec_prefixes.push(trimmed.to_string());
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if trimmed.starts_with('/') {
+                let hp = std::path::PathBuf::from(trimmed);
+                write_prefixes.push(hp.join(".cargo").display().to_string());
+                exec_prefixes.push(hp.join(".cargo").display().to_string());
+                exec_prefixes.push(hp.join(".rustup").display().to_string());
+                exec_prefixes.push(hp.join(".local").display().to_string());
+            }
+        }
+        let ceiling_yaml = format!(
+            "node_id: worker-node\narch: x86_64\nallowed_backends: [Kernel]\nallowed_read_prefixes: [/]\nallowed_write_prefixes: [{}]\nallowed_exec_prefixes: [{}]\nallowed_egress_cidrs: []\nmax_memlock_kb: 65536\nmax_cpu_cores: 4\nmax_memory_mb: 8192\nmax_pids: 512\nallow_spacemit_ai_thread: false\n",
+            write_prefixes.join(", "),
+            exec_prefixes.join(", "),
+        );
+        std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
+
+        let cfg = WorkerConfig {
+            node_id: "worker-node".to_string(),
+            arch: "x86_64".to_string(),
+            workspace_dir: dir.path().to_path_buf(),
+            ..WorkerConfig::default()
+        };
+        let sandbox_runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".to_string(),
+            "x86_64".to_string(),
+            ceiling_path,
+            dir.path().join("set_ai_thread"),
+        )
+        .with_workspace_dir(dir.path().to_path_buf());
+        let runner = StageRunner::with_sandbox_runner(cfg, sandbox_runner);
+
+        let (tx, _rx) = mpsc::channel(32);
+        let task = StageDispatchTask {
+            job_id: "job-ksb".to_string(),
+            stage_id: "stage-ksb".to_string(),
+            stage_name: "sandbox".to_string(),
+            repo_name: "LMA1980/mu-ci-worker".to_string(),
+            timeout_seconds: 10,
+            threads: 1,
+            tasks: vec![TypedTaskInvocation {
+                task_id: "fmt-ver".to_string(),
+                tool_name: "cargo-fmt".to_string(),
+                args: vec!["--version".to_string()],
+                working_dir: None,
+                env_vars: Vec::new(),
+                sandbox: mu_ci_ipc::SandboxConstraintSpec::default(),
+                sccache_mode: Default::default(),
+            }],
+            ..Default::default()
+        };
+
+        let res = runner.run_stage(&task, tx, None).await;
+        assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
     }
 }

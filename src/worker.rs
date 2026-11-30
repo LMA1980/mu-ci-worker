@@ -13,13 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::time::sleep;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, connect_async_tls_with_config, Connector};
 use tracing::{info, warn};
 
 use crate::concurrency::NodeConcurrencyLimiter;
 use crate::config::WorkerConfig;
+use crate::sandbox::WorkerSandboxRunner;
 use crate::stage_runner::{StageExecutionResult, StageRunner};
 use crate::telemetry_emitter::{HardwareProfile, StageTraceSession};
 
@@ -238,6 +239,7 @@ pub struct WorkerAgent {
     active_processes: Arc<RwLock<HashMap<StageKey, u32>>>,
     cancelled_stages: Arc<RwLock<HashMap<StageKey, String>>>,
     cancel_notifiers: Arc<RwLock<CancelNotifierMap>>,
+    sandbox_runner: Option<WorkerSandboxRunner>,
 }
 
 impl WorkerAgent {
@@ -254,7 +256,14 @@ impl WorkerAgent {
             active_processes: Arc::new(RwLock::new(HashMap::new())),
             cancelled_stages: Arc::new(RwLock::new(HashMap::new())),
             cancel_notifiers: Arc::new(RwLock::new(HashMap::new())),
+            sandbox_runner: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_sandbox_runner(mut self, sandbox_runner: WorkerSandboxRunner) -> Self {
+        self.sandbox_runner = Some(sandbox_runner);
+        self
     }
 
     /// Records a [`StageCancelTask`] for either a queued or active stage, notifying any
@@ -402,11 +411,62 @@ impl WorkerAgent {
         &self,
         shutdown_watch: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let controller_lower = self.config.controller_url.trim_start().to_ascii_lowercase();
+        let is_wss = controller_lower.starts_with("wss://");
+        if self.config.require_mtls && !is_wss {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "mTLS is required (require_mtls=true), but controller_url '{}' does not use wss://",
+                    self.config.controller_url
+                ),
+            )));
+        }
+
         let mut req = self.config.controller_url.clone().into_client_request()?;
         req.headers_mut()
             .insert("x-cluster-token", self.config.cluster_token.parse()?);
 
-        let (ws_stream, _) = connect_async(req).await?;
+        // Read CA/leaf certs freshly per connection attempt so 16h/annual rotations require zero restarts.
+        let (ws_stream, _) = if is_wss {
+            let connector = if self.config.tls_ca_path.is_some()
+                || self.config.tls_cert_path.is_some()
+                || self.config.tls_key_path.is_some()
+                || self.config.require_mtls
+            {
+                let tls_cfg = crate::config::build_rustls_client_config(
+                    self.config.tls_ca_path.as_deref(),
+                    self.config.tls_cert_path.as_deref(),
+                    self.config.tls_key_path.as_deref(),
+                    self.config.require_mtls,
+                )
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                Some(Connector::Rustls(Arc::new(tls_cfg)))
+            } else {
+                None
+            };
+            connect_async_tls_with_config(req, None, false, connector).await?
+        } else if self.config.tls_ca_path.is_some()
+            && self.config.tls_cert_path.is_some()
+            && self.config.tls_key_path.is_some()
+        {
+            let tls_cfg = crate::config::build_rustls_client_config(
+                self.config.tls_ca_path.as_deref(),
+                self.config.tls_cert_path.as_deref(),
+                self.config.tls_key_path.as_deref(),
+                false,
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            connect_async_tls_with_config(
+                req,
+                None,
+                false,
+                Some(Connector::Rustls(Arc::new(tls_cfg))),
+            )
+            .await?
+        } else {
+            connect_async(req).await?
+        };
         info!("Successfully connected to cluster tunnel!");
 
         let (mut ws_sender, mut ws_receiver) = ws_stream.split();
@@ -517,7 +577,13 @@ impl WorkerAgent {
             }
         });
 
-        let stage_runner = Arc::new(StageRunner::new(self.config.clone()));
+        let stage_runner = match &self.sandbox_runner {
+            Some(runner) => Arc::new(StageRunner::with_sandbox_runner(
+                self.config.clone(),
+                runner.clone(),
+            )),
+            None => Arc::new(StageRunner::new(self.config.clone())),
+        };
         let liveness_timeout = crate::config::first_parsed_env::<u64>(&[
             "MU_CI_WORKER_LIVENESS_TIMEOUT_SECS",
             "MU_CI_LIVENESS_TIMEOUT_SECS",
@@ -1142,5 +1208,143 @@ Cached:          1572864 kB
             .as_deref()
             .unwrap()
             .contains("SIGKILL"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_connect_and_process_require_mtls_fails_closed_on_ws_and_missing_certs() {
+        let cfg_ws = WorkerConfig {
+            controller_url: "ws://127.0.0.1:8000/api/cluster/tunnel".to_string(),
+            require_mtls: true,
+            ..WorkerConfig::default()
+        };
+        let agent_ws = WorkerAgent::new(cfg_ws);
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let err = agent_ws
+            .connect_and_process(&mut rx)
+            .await
+            .expect_err("require_mtls with ws:// must fail closed");
+        assert!(err.to_string().contains("wss://"));
+
+        let cfg_missing = WorkerConfig {
+            controller_url: "wss://127.0.0.1:9444/api/cluster/tunnel".to_string(),
+            require_mtls: true,
+            ..WorkerConfig::default()
+        };
+        let agent_missing = WorkerAgent::new(cfg_missing);
+        let err_missing = agent_missing
+            .connect_and_process(&mut rx)
+            .await
+            .expect_err("require_mtls with missing certs must fail closed");
+        assert!(err_missing.to_string().contains("missing"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_wss_mtls_tunnel_connects_and_reloads_rotated_cert() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use rustls::server::WebPkiClientVerifier;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cli_key_1 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_params_1 =
+            CertificateParams::new(vec!["worker-1.example.internal".to_string()]).unwrap();
+        let cli_cert_1 = cli_params_1.signed_by(&cli_key_1, &ca_issuer).unwrap();
+
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&cert_path, cli_cert_1.pem()).unwrap();
+        std::fs::write(&key_path, cli_key_1.serialize_pem()).unwrap();
+
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
+            .build()
+            .unwrap();
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(srv_cert.der().to_vec())],
+            PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut seen_ders = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let peer_der = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|c| c.as_ref().to_vec())
+                    .unwrap();
+                seen_ders.push(peer_der);
+                let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+                let _reg = ws.next().await;
+                let _ = ws.close(None).await;
+            }
+            seen_ders
+        });
+
+        let cfg = WorkerConfig {
+            controller_url: format!("wss://localhost:{}/api/cluster/tunnel", addr.port()),
+            cluster_token: "test-token".to_string(),
+            node_id: "worker-test".to_string(),
+            tls_ca_path: Some(ca_path.clone()),
+            tls_cert_path: Some(cert_path.clone()),
+            tls_key_path: Some(key_path.clone()),
+            require_mtls: true,
+            ..WorkerConfig::default()
+        };
+        let agent = WorkerAgent::new(cfg);
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        agent.connect_and_process(&mut rx).await.unwrap();
+
+        // Rotate client cert on disk without reconstructing WorkerAgent
+        let cli_key_2 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_params_2 =
+            CertificateParams::new(vec!["worker-1.example.internal".to_string()]).unwrap();
+        let cli_cert_2 = cli_params_2.signed_by(&cli_key_2, &ca_issuer).unwrap();
+        std::fs::write(&cert_path, cli_cert_2.pem()).unwrap();
+        std::fs::write(&key_path, cli_key_2.serialize_pem()).unwrap();
+
+        agent.connect_and_process(&mut rx).await.unwrap();
+
+        let seen = server_task.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(
+            seen[0], seen[1],
+            "WorkerAgent must reload rotated client cert per connection attempt"
+        );
     }
 }

@@ -36,9 +36,16 @@ async fn test_stage_runner_execution_and_log_batching() {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
 
-    let runner = StageRunner::new(config);
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+        config.node_id.clone(),
+        config.arch.clone(),
+    )
+    .with_allow_default_ceiling(true)
+    .with_workspace_dir(config.workspace_dir.clone());
+    let runner = StageRunner::with_sandbox_runner(config, sandbox_runner);
     let (log_tx, mut log_rx) = mpsc::channel(32);
 
     let task = StageDispatchTask {
@@ -241,6 +248,7 @@ async fn test_path_traversal_rejection_absolute_working_dir() {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
     let runner = StageRunner::new(config);
     let (log_tx, _log_rx) = mpsc::channel(32);
@@ -291,6 +299,7 @@ async fn test_path_traversal_rejection_parent_dir() {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
     let runner = StageRunner::new(config);
     let (log_tx, _log_rx) = mpsc::channel(32);
@@ -341,6 +350,7 @@ async fn test_path_traversal_rejection_malicious_repo_and_ids() {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
     let runner = StageRunner::new(config);
     let (log_tx, _log_rx) = mpsc::channel(32);
@@ -484,10 +494,18 @@ async fn test_stage_runner_streams_spans_and_correlated_logs_to_muobserve_collec
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     };
 
     let emitter = TelemetryEmitter::new(collector_addr).with_timeout(Duration::from_secs(2));
-    let runner = StageRunner::new(config).with_telemetry_emitter(emitter);
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+        config.node_id.clone(),
+        config.arch.clone(),
+    )
+    .with_allow_default_ceiling(true)
+    .with_workspace_dir(config.workspace_dir.clone());
+    let runner =
+        StageRunner::with_sandbox_runner(config, sandbox_runner).with_telemetry_emitter(emitter);
     let (log_tx, mut log_rx) = mpsc::channel(32);
 
     let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";

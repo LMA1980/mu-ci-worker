@@ -33,6 +33,7 @@ fn make_test_config(workspace_dir: PathBuf) -> WorkerConfig {
         use_btrfs: false,
         isolation_mode: IsolationMode::None,
         rust_semver: None,
+        ..WorkerConfig::default()
     }
 }
 
@@ -426,7 +427,13 @@ fn test_challenge_4_fail_closed_secret_resolution() {
 async fn test_challenge_5_workspace_isolation_and_cleanup_boundary() {
     let temp_workspace = tempfile::tempdir().unwrap();
     let config = make_test_config(temp_workspace.path().to_path_buf());
-    let runner = StageRunner::new(config.clone());
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+        config.node_id.clone(),
+        config.arch.clone(),
+    )
+    .with_allow_default_ceiling(true)
+    .with_workspace_dir(config.workspace_dir.clone());
+    let runner = StageRunner::with_sandbox_runner(config.clone(), sandbox_runner);
     let (log_tx, _log_rx) = mpsc::channel(32);
 
     let stages_dir = config.workspace_dir.join("stages");
