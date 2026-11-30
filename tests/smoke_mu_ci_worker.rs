@@ -264,12 +264,20 @@ async fn smoke_mu_ci_worker_tunnel_registration_and_heartbeat() {
     let tok_srv = Arc::clone(&expected_token);
     let server_handle = tokio::spawn(async move {
         // Connection 1: reject unauthenticated upgrade with 401 Unauthorized.
-        let (unauth_stream, _) = listener.accept().await.unwrap();
+        let (unauth_stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                .await
+                .expect("timed out waiting for unauthenticated connection")
+                .unwrap();
         let unauth_res = accept_checked_ws(unauth_stream, Arc::clone(&tok_srv)).await;
         assert!(unauth_res.is_err());
 
         // Connection 2: accept authenticated worker tunnel and verify registration -> heartbeat -> ping/pong -> shutdown.
-        let (auth_stream, _) = listener.accept().await.unwrap();
+        let (auth_stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                .await
+                .expect("timed out waiting for authenticated connection")
+                .unwrap();
         let mut ws = accept_checked_ws(auth_stream, Arc::clone(&tok_srv))
             .await
             .expect("Authenticated worker handshake must succeed");
@@ -343,7 +351,10 @@ async fn smoke_mu_ci_worker_tunnel_registration_and_heartbeat() {
     env_map.insert("MU_CI_WORKER_USE_BTRFS", "false".to_string());
     env_map.insert("MU_CI_WORKER_ISOLATION", "none".to_string());
 
-    let loaded_cfg = WorkerConfig::load_with_env(|k| env_map.get(k).cloned());
+    let mut loaded_cfg = WorkerConfig::load_with_env(|k| env_map.get(k).cloned());
+    loaded_cfg.tls_ca_path = None;
+    loaded_cfg.tls_cert_path = None;
+    loaded_cfg.tls_key_path = None;
     assert_eq!(loaded_cfg.controller_url, ws_url);
     assert_eq!(loaded_cfg.max_slots, 1);
     assert_eq!(loaded_cfg.isolation_mode, IsolationMode::None);

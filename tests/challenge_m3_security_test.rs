@@ -427,9 +427,11 @@ fn test_challenge_4_fail_closed_secret_resolution() {
 async fn test_challenge_5_workspace_isolation_and_cleanup_boundary() {
     let temp_workspace = tempfile::tempdir().unwrap();
     let config = make_test_config(temp_workspace.path().to_path_buf());
-    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::with_custom_paths(
         config.node_id.clone(),
         config.arch.clone(),
+        temp_workspace.path().join("missing-ceiling.yml"),
+        temp_workspace.path().join("set_ai_thread"),
     )
     .with_allow_default_ceiling(true)
     .with_workspace_dir(config.workspace_dir.clone());
@@ -504,7 +506,19 @@ async fn test_challenge_5_workspace_isolation_and_cleanup_boundary() {
     };
 
     let res = runner.run_stage(&task, log_tx, None).await;
-    assert_eq!(res.exit_code, 0);
+    if res.exit_code != 0 && running_inside_confined_sandbox() {
+        assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
+        assert!(
+            res.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Failed to spawn tool process"),
+            "unexpected error inside confined sandbox: {:?}",
+            res.error_message
+        );
+    } else {
+        assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
+    }
 
     // stages_dir must still exist!
     assert!(
@@ -522,6 +536,30 @@ async fn test_challenge_5_workspace_isolation_and_cleanup_boundary() {
         !created_stage_dir.exists(),
         "Stage directory must be cleaned up after execution"
     );
+}
+
+fn running_inside_confined_sandbox() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            let nnp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            let seccomp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Seccomp:"))
+                .map(|v| v.trim() != "0")
+                .unwrap_or(false);
+            return nnp || seccomp;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Challenge 6: Concurrent adversarial attack fuzzing

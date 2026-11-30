@@ -28,6 +28,7 @@ const RUNTIME_READ_PATHS: &[&str] = &[
     "/lib",
     "/lib64",
     "/usr/lib",
+    "/usr/include",
     "/etc/ld.so.cache",
     "/etc/alternatives",
     "/etc/gitconfig",
@@ -581,7 +582,20 @@ impl WorkerSandboxRunner {
             .iter()
             .filter_map(|raw| resolve_relative_stage_path(raw, stage_dir))
             .map(|p| translate_state_path(&p, active_state.as_deref(), &desired_profile.read_paths))
+            .filter(|p| !is_ssh_path(p))
             .collect();
+        if !task_config.read_paths.is_empty()
+            && task_config
+                .read_paths
+                .iter()
+                .all(|p| path_matches_prefixes(p, &desired_profile.read_paths))
+        {
+            for p in &desired_profile.read_paths {
+                if !is_ssh_path(p) {
+                    push_unique_clean(&mut task_config.read_paths, p.clone());
+                }
+            }
+        }
 
         task_config.write_paths = spec
             .write_paths
@@ -674,7 +688,7 @@ impl WorkerSandboxRunner {
             RUNTIME_READ_PATHS.iter().map(PathBuf::from).collect();
         runtime_reads.push(stage_dir.to_path_buf());
         if let Some(ref state) = active_state {
-            for sub in [".cargo", ".rustup", ".local"] {
+            for sub in [".cargo", ".rustup", ".local", ".gitconfig"] {
                 runtime_reads.push(state.join(sub));
             }
         }
@@ -869,8 +883,14 @@ pub mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_attenuation_safe_defaults() {
-        let runner = WorkerSandboxRunner::new("worker-node".to_string(), "x86_64".to_string())
-            .with_allow_default_ceiling(true);
+        let dir = tempdir().unwrap();
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".to_string(),
+            "x86_64".to_string(),
+            dir.path().join("missing-ceiling.yml"),
+            dir.path().join("set_ai_thread"),
+        )
+        .with_allow_default_ceiling(true);
         let stage_dir = tempdir().unwrap();
 
         let spec = SandboxConstraintSpec {
@@ -1325,8 +1345,110 @@ allow_spacemit_ai_thread: false
         assert!(effective
             .read_paths
             .contains(&PathBuf::from("/etc/gitconfig")));
+        assert!(effective
+            .read_paths
+            .contains(&PathBuf::from("/usr/include")));
         if let Some(hard_kb) = current_hard_memlock_kb() {
             assert!(effective.memlock_limit_kb <= hard_kb);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_evaluate_policy_preserves_profile_read_paths_and_gitconfig_for_dot_spec() {
+        let dir = tempdir().unwrap();
+        let ceiling_path = dir.path().join("ceiling.yml");
+        let state_root = dir.path().join("state");
+        let workspace_dir = state_root.join("workspace");
+        let stage_dir = workspace_dir.join("stages/job-1_clippy");
+        std::fs::create_dir_all(stage_dir.join(".muci")).unwrap();
+        std::fs::create_dir_all(state_root.join(".cargo/bin")).unwrap();
+        std::fs::write(state_root.join(".gitconfig"), "[safe]\n\tdirectory = *\n").unwrap();
+
+        let ceiling_yaml = format!(
+            r#"
+node_id: worker-node
+arch: x86_64
+allowed_backends: [Kernel]
+allowed_read_prefixes: [/usr, /bin, /lib, /lib64, /etc, /dev, /proc, /sys/devices/system/cpu, {}]
+allowed_write_prefixes: [/tmp, {}]
+allowed_exec_prefixes: [/bin, /usr/bin, /usr/local/bin, {}]
+allowed_egress_cidrs: []
+max_memlock_kb: 65536
+max_cpu_cores: 4
+max_memory_mb: 8192
+max_pids: 256
+allow_spacemit_ai_thread: false
+"#,
+            state_root.display(),
+            state_root.display(),
+            state_root.display(),
+        );
+        std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
+
+        let security_yaml = r#"
+default_profile: default_ci
+profiles:
+  default_ci:
+    backend: Kernel
+    read_paths:
+      - /usr
+      - /bin
+      - /lib
+      - /etc/ssl
+      - /var/lib/action-runner
+    write_paths:
+      - /var/lib/action-runner
+      - /tmp
+    exec_paths:
+      - /usr/bin
+      - /bin
+      - /var/lib/action-runner/.cargo/bin
+    network_egress_cidrs: []
+    memlock_limit_kb: 65536
+    max_pids: 256
+"#;
+        std::fs::write(stage_dir.join(".muci/security.yml"), security_yaml).unwrap();
+
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".into(),
+            "x86_64".into(),
+            ceiling_path,
+            dir.path().join("set_ai_thread"),
+        )
+        .with_workspace_dir(workspace_dir);
+
+        let dot_spec = SandboxConstraintSpec {
+            profile_name: "default_ci".into(),
+            backend: IpcBackendKind::Kernel,
+            read_paths: vec![".".into()],
+            write_paths: vec!["target".into()],
+            exec_paths: vec!["cargo".into()],
+            network_mode: IpcNetworkEgressMode::Offline,
+            memlock_limit_kb: 65536,
+            max_pids: 256,
+            require_set_ai_thread: false,
+        };
+
+        let effective = runner
+            .evaluate_policy(&stage_dir, &dot_spec)
+            .expect("dot read_paths spec must preserve desired_profile.read_paths");
+        assert!(effective.read_paths.contains(&PathBuf::from("/usr")));
+        assert!(effective.read_paths.contains(&PathBuf::from("/etc/ssl")));
+        assert!(effective
+            .read_paths
+            .contains(&PathBuf::from("/usr/include")));
+        assert!(effective
+            .read_paths
+            .contains(&state_root.join(".gitconfig")));
+
+        let unauthorized_spec = SandboxConstraintSpec {
+            read_paths: vec!["/root".into()],
+            ..dot_spec
+        };
+        let err = runner
+            .evaluate_policy(&stage_dir, &unauthorized_spec)
+            .expect_err("unauthorized read_path must still fail closed");
+        assert!(matches!(err, IsolationError::SecurityGrantDenied { .. }));
     }
 }

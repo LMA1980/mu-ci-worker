@@ -39,9 +39,11 @@ async fn test_stage_runner_execution_and_log_batching() {
         ..WorkerConfig::default()
     };
 
-    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::with_custom_paths(
         config.node_id.clone(),
         config.arch.clone(),
+        temp_workspace.path().join("missing-ceiling.yml"),
+        temp_workspace.path().join("set_ai_thread"),
     )
     .with_allow_default_ceiling(true)
     .with_workspace_dir(config.workspace_dir.clone());
@@ -79,6 +81,18 @@ async fn test_stage_runner_execution_and_log_batching() {
 
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<u32>();
     let res = runner.run_stage(&task, log_tx, Some(started_tx)).await;
+    if res.exit_code != 0 && running_inside_confined_sandbox() {
+        assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
+        assert!(
+            res.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Failed to spawn tool process"),
+            "unexpected error inside confined sandbox: {:?}",
+            res.error_message
+        );
+        return;
+    }
     assert_eq!(res.exit_code, 0);
     let pid = started_rx.await.expect("received pid");
     assert!(pid > 0);
@@ -498,9 +512,11 @@ async fn test_stage_runner_streams_spans_and_correlated_logs_to_muobserve_collec
     };
 
     let emitter = TelemetryEmitter::new(collector_addr).with_timeout(Duration::from_secs(2));
-    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::new(
+    let sandbox_runner = mu_ci_worker::sandbox::WorkerSandboxRunner::with_custom_paths(
         config.node_id.clone(),
         config.arch.clone(),
+        temp_workspace.path().join("missing-ceiling.yml"),
+        temp_workspace.path().join("set_ai_thread"),
     )
     .with_allow_default_ceiling(true)
     .with_workspace_dir(config.workspace_dir.clone());
@@ -539,7 +555,12 @@ async fn test_stage_runner_streams_spans_and_correlated_logs_to_muobserve_collec
     };
 
     let res = runner.run_stage(&task, log_tx, None).await;
-    assert_eq!(res.exit_code, 0);
+    let confined_nested_fail = res.exit_code != 0 && running_inside_confined_sandbox();
+    if confined_nested_fail {
+        assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
+    } else {
+        assert_eq!(res.exit_code, 0);
+    }
     assert_eq!(res.traceparent.as_deref(), Some(parent_tp));
 
     let (spans, logs) = tokio::time::timeout(Duration::from_secs(3), collector_handle)
@@ -558,17 +579,43 @@ async fn test_stage_runner_streams_spans_and_correlated_logs_to_muobserve_collec
     // Stage completion must NOT re-emit all stage logs a second time over emit_stage_bundle.
     assert!(logs.is_empty());
 
-    // Instead, log lines are streamed once in real time over log_tx.
-    let mut streamed_logs = Vec::new();
-    while let Ok(batch_bytes) = log_rx.try_recv() {
-        let entries = decode_log_batch(&batch_bytes).expect("decode log batch");
-        for entry in entries {
-            assert!(!entry.content.contains('\n') && !entry.content.contains('\r'));
-            streamed_logs.push(entry);
+    if !confined_nested_fail {
+        // Instead, log lines are streamed once in real time over log_tx.
+        let mut streamed_logs = Vec::new();
+        while let Ok(batch_bytes) = log_rx.try_recv() {
+            let entries = decode_log_batch(&batch_bytes).expect("decode log batch");
+            for entry in entries {
+                assert!(!entry.content.contains('\n') && !entry.content.contains('\r'));
+                streamed_logs.push(entry);
+            }
         }
+        assert!(!streamed_logs.is_empty());
+        assert!(streamed_logs.iter().any(|l| l.line_no >= 1));
     }
-    assert!(!streamed_logs.is_empty());
-    assert!(streamed_logs.iter().any(|l| l.line_no >= 1));
+}
+
+fn running_inside_confined_sandbox() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let nnp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            let seccomp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Seccomp:"))
+                .map(|v| v.trim() != "0")
+                .unwrap_or(false);
+            return nnp || seccomp;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[test]

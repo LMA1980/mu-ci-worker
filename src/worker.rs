@@ -446,24 +446,6 @@ impl WorkerAgent {
                 None
             };
             connect_async_tls_with_config(req, None, false, connector).await?
-        } else if self.config.tls_ca_path.is_some()
-            && self.config.tls_cert_path.is_some()
-            && self.config.tls_key_path.is_some()
-        {
-            let tls_cfg = crate::config::build_rustls_client_config(
-                self.config.tls_ca_path.as_deref(),
-                self.config.tls_cert_path.as_deref(),
-                self.config.tls_key_path.as_deref(),
-                false,
-            )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            connect_async_tls_with_config(
-                req,
-                None,
-                false,
-                Some(Connector::Rustls(Arc::new(tls_cfg))),
-            )
-            .await?
         } else {
             connect_async(req).await?
         };
