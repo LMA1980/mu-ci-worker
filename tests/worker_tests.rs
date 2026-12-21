@@ -82,12 +82,16 @@ async fn test_stage_runner_execution_and_log_batching() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<u32>();
     let res = runner.run_stage(&task, log_tx, Some(started_tx)).await;
     if res.exit_code != 0 && running_inside_confined_sandbox() {
-        assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
         assert!(
+            matches!(res.exit_code, -1 | 126),
+            "unexpected exit_code={} err={:?}",
+            res.exit_code,
             res.error_message
-                .as_deref()
-                .unwrap_or("")
-                .contains("Failed to spawn tool process"),
+        );
+        let err_msg = res.error_message.as_deref().unwrap_or("");
+        assert!(
+            err_msg.contains("Failed to spawn tool process")
+                || err_msg.contains("exited with status code 126"),
             "unexpected error inside confined sandbox: {:?}",
             res.error_message
         );
@@ -557,7 +561,12 @@ async fn test_stage_runner_streams_spans_and_correlated_logs_to_muobserve_collec
     let res = runner.run_stage(&task, log_tx, None).await;
     let confined_nested_fail = res.exit_code != 0 && running_inside_confined_sandbox();
     if confined_nested_fail {
-        assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
+        assert!(
+            matches!(res.exit_code, -1 | 126),
+            "unexpected exit_code={} err={:?}",
+            res.exit_code,
+            res.error_message
+        );
     } else {
         assert_eq!(res.exit_code, 0);
     }

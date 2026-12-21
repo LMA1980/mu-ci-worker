@@ -241,6 +241,19 @@ fn translate_state_path(
     active_state: Option<&Path>,
     allowed_prefixes: &[PathBuf],
 ) -> PathBuf {
+    if let Some(state) = active_state {
+        for known_root in [LEGACY_STATE_ROOT, CANONICAL_STATE_ROOT] {
+            if let Ok(rel) = path.strip_prefix(known_root) {
+                if Path::new(known_root) != state {
+                    let preferred = state.join(rel);
+                    if path_matches_prefixes(&preferred, allowed_prefixes) {
+                        return preferred;
+                    }
+                }
+            }
+        }
+    }
+
     if path_matches_prefixes(path, allowed_prefixes) {
         return path.to_path_buf();
     }
@@ -1520,5 +1533,136 @@ profiles:
         let eff = runner.evaluate_policy(&stage_dir, &spec).unwrap();
         assert!(eff.write_paths.contains(&tmp_dir));
         assert!(eff.exec_paths.contains(&tmp_dir));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_translate_state_path_prefers_active_state_over_wildcard_ceiling() {
+        let dir = tempdir().unwrap();
+        let ceiling_path = dir.path().join("ceiling.yml");
+        let state_root = dir.path().join("state");
+        assert_ne!(state_root, Path::new(LEGACY_STATE_ROOT));
+        assert_ne!(state_root, Path::new(CANONICAL_STATE_ROOT));
+
+        let workspace_dir = state_root.join("workspace");
+        let stage_dir = workspace_dir.join("jobs/job-1/stage-1");
+        std::fs::create_dir_all(stage_dir.join(".muci")).unwrap();
+        std::fs::create_dir_all(state_root.join(".rustup")).unwrap();
+        std::fs::create_dir_all(state_root.join(".cargo/bin")).unwrap();
+
+        let ceiling_yaml = format!(
+            r#"
+node_id: worker-node
+arch: x86_64
+allowed_backends: [Kernel]
+allowed_read_prefixes: [/]
+allowed_write_prefixes: [/tmp, {}]
+allowed_exec_prefixes: [/bin, /usr/bin, /usr/local/bin, /var/lib/action-runner, {}]
+allowed_egress_cidrs: []
+max_memlock_kb: 65536
+max_cpu_cores: 4
+max_memory_mb: 8192
+max_pids: 256
+allow_spacemit_ai_thread: false
+"#,
+            state_root.display(),
+            state_root.display(),
+        );
+        std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
+
+        let security_yaml = r#"
+default_profile: default_ci
+profiles:
+  default_ci:
+    backend: Kernel
+    read_paths:
+      - /usr
+      - /bin
+      - /lib
+      - /var/lib/action-runner
+      - /var/lib/action-runner/.rustup
+      - /var/lib/action-runner/.cargo/bin
+    write_paths:
+      - /var/lib/action-runner
+      - /tmp
+    exec_paths:
+      - /usr/bin
+      - /bin
+      - /var/lib/action-runner/.rustup
+      - /var/lib/action-runner/.cargo/bin
+    network_egress_cidrs: []
+    memlock_limit_kb: 65536
+    max_pids: 256
+"#;
+        std::fs::write(stage_dir.join(".muci/security.yml"), security_yaml).unwrap();
+
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".into(),
+            "x86_64".into(),
+            ceiling_path,
+            dir.path().join("set_ai_thread"),
+        )
+        .with_workspace_dir(workspace_dir);
+
+        let spec = SandboxConstraintSpec {
+            profile_name: "default_ci".into(),
+            backend: IpcBackendKind::Kernel,
+            read_paths: vec![".".into()],
+            write_paths: vec!["target".into()],
+            exec_paths: vec!["/usr/bin".into()],
+            network_mode: IpcNetworkEgressMode::Offline,
+            memlock_limit_kb: 65536,
+            max_pids: 256,
+            require_set_ai_thread: false,
+        };
+
+        let effective = runner
+            .evaluate_policy(&stage_dir, &spec)
+            .expect("legacy state paths must translate even with '/' in allowed_read_prefixes");
+
+        assert!(effective.read_paths.contains(&state_root));
+        assert!(effective.read_paths.contains(&state_root.join(".rustup")));
+        assert!(effective
+            .read_paths
+            .contains(&state_root.join(".cargo/bin")));
+        assert!(effective.exec_paths.contains(&state_root.join(".rustup")));
+        assert!(effective
+            .exec_paths
+            .contains(&state_root.join(".cargo/bin")));
+
+        for legacy in [
+            Path::new("/var/lib/action-runner"),
+            Path::new("/var/lib/action-runner/.rustup"),
+            Path::new("/var/lib/action-runner/.cargo/bin"),
+        ] {
+            assert_eq!(
+                translate_state_path(legacy, Some(state_root.as_path()), &[PathBuf::from("/")],),
+                state_root.join(legacy.strip_prefix("/var/lib/action-runner").unwrap())
+            );
+            assert!(
+                !effective.exec_paths.iter().any(|p| p == legacy),
+                "untranslated legacy exec path remained: {legacy:?} in {:?}",
+                effective.exec_paths
+            );
+        }
+        // Only assert legacy root is absent from read_paths when the host runner does not itself
+        // live under /var/lib/action-runner (evaluate_policy appends active $CARGO_HOME/$RUSTUP_HOME).
+        if std::env::var("RUSTUP_HOME")
+            .ok()
+            .as_deref()
+            .is_none_or(|v| !v.starts_with("/var/lib/action-runner"))
+        {
+            for legacy in [
+                Path::new("/var/lib/action-runner"),
+                Path::new("/var/lib/action-runner/.rustup"),
+                Path::new("/var/lib/action-runner/.cargo/bin"),
+            ] {
+                assert!(
+                    !effective.read_paths.iter().any(|p| p == legacy),
+                    "untranslated legacy read path remained: {legacy:?} in {:?}",
+                    effective.read_paths
+                );
+            }
+        }
     }
 }

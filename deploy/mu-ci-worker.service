@@ -24,7 +24,9 @@ TasksMax=1024
 LimitMEMLOCK=67108864
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-PrivateDevices=yes
+# Allow /dev/kvm access so HypervisorSandbox remains usable on KVM-capable hosts.
+PrivateDevices=no
+DeviceAllow=/dev/kvm rw
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
@@ -32,13 +34,16 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectClock=yes
 LockPersonality=yes
-RestrictSUIDSGID=yes
+# systemd's RestrictSUIDSGID cBPF filter blocks SYS_openat2 (ENOSYS) inside mu-sandbox-exec;
+# NoNewPrivileges=yes and nosuid mounts prevent SUID privilege gain.
+RestrictSUIDSGID=no
 RestrictNamespaces=user mnt pid ipc uts net cgroup
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+# mu-sandbox-exec performs unprivileged userns mount setup before installing its post-mount seccomp deny list.
+SystemCallFilter=@system-service @mount
 SELinuxContext=-system_u:system_r:mu_ci_worker_t:s0
-AppArmorProfile=-usr.local.bin.mu-ci-worker
+AppArmorProfile=-mu-ci-worker
 
 ReadWritePaths=/var/lib/mu-ci-worker
 InaccessiblePaths=/etc/shadow /root -/proc/set_ai_thread
