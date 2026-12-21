@@ -20,7 +20,7 @@ tasks:
 
   audit-task:
     tool: "cargo-audit"
-    args: []
+    args: ["--db", "/var/lib/mu-ci-worker/.cargo/advisory-db"]
     timeout_seconds: 180
     sandbox_profile: "default_ci"
 
@@ -48,7 +48,7 @@ tasks:
     env:
       CARGO_TARGET_DIR: "target"
       MIRIFLAGS: "-Zmiri-disable-isolation"
-      TMPDIR: "/var/lib/action-runner/.cache"
+      TMPDIR: "/var/lib/mu-ci-worker/.cache"
     timeout_seconds: 1800
     sandbox_profile: "default_ci"
 
