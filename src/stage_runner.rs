@@ -418,6 +418,10 @@ async fn terminate_child_process_group(child: &mut tokio::process::Child, pid: u
             .await
             .is_ok()
         {
+            // Ensure any background grandchild sharing the process group is terminated.
+            unsafe {
+                let _ = libc::kill(-raw_pid, libc::SIGKILL);
+            }
             return;
         }
         unsafe {
@@ -3938,12 +3942,27 @@ allow_spacemit_ai_thread: false
             sccache_mode: Default::default(),
         };
 
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (mut liveness_rx, liveness_tx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tx_fd = liveness_tx.as_raw_fd();
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
             "sleep 30 & gpid=$!; printf \"GPID=%s\\nrunning 2 tests\\ntest alpha::passes ... ok\\ntest beta::passes ... ok\\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n\" \"$gpid\"; sleep 30",
         ]);
         cmd.process_group(0);
+        unsafe {
+            cmd.pre_exec(move || {
+                // Clear FD_CLOEXEC on the write end so both shell and grandchild inherit it;
+                // EOF on liveness_rx proves kernel do_exit() even if PID 1 has not reaped zombies.
+                let flags = libc::fcntl(tx_fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(tx_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
 
         let adapter = mu_ci_tools::adapters::CargoMiriAdapter;
         let inv = &task.tasks[0];
@@ -4009,23 +4028,30 @@ allow_spacemit_ai_thread: false
             .trim()
             .parse()
             .expect("numeric grandchild pid");
-        // Allow OS a brief moment to reap the killed grandchild (or treat zombie state as terminated).
+        // Drop the parent's copy of the inherited socket so EOF proves all processes in the
+        // group (including un-reaped zombies under CLONE_NEWPID) have exited.
+        drop(liveness_tx);
+        liveness_rx.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 1];
         let mut terminated = false;
-        for _ in 0..20 {
-            let alive = unsafe { libc::kill(gpid, 0) };
-            if alive == -1 {
-                terminated = true;
-                break;
-            }
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{gpid}/stat")) {
-                if let Some(after_comm) = stat.rsplit_once(')') {
-                    if after_comm.1.trim_start().starts_with('Z') {
-                        terminated = true;
-                        break;
-                    }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match liveness_rx.read(&mut buf) {
+                Ok(0) => {
+                    terminated = true;
+                    break;
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("unexpected liveness_rx read error for grandchild {gpid}: {e}"),
+                Ok(_) => {}
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
             terminated,
