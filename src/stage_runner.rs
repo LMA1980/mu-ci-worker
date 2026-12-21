@@ -661,6 +661,65 @@ fn cgroup_enforcement_mode_from_env() -> CgroupEnforcementMode {
     }
 }
 
+/// Rewrites legacy `/var/lib/action-runner` env-var prefixes (such as `TMPDIR`
+/// in existing workflows) to the active canonical worker state root.
+fn translate_state_env_value(val: &str, workspace_dir: &Path) -> String {
+    const LEGACY_ROOT: &str = "/var/lib/action-runner";
+    const CANONICAL_ROOT: &str = "/var/lib/mu-ci-worker";
+
+    let rest = if val == LEGACY_ROOT {
+        ""
+    } else if let Some(suffix) = val.strip_prefix("/var/lib/action-runner/") {
+        suffix
+    } else {
+        return val.to_string();
+    };
+
+    let active_root = workspace_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| *n == "workspace")
+        .and_then(|_| workspace_dir.parent())
+        .or_else(|| {
+            #[cfg(not(miri))]
+            {
+                let p = Path::new(CANONICAL_ROOT);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+            None
+        });
+
+    let Some(root) = active_root else {
+        return val.to_string();
+    };
+    if root == Path::new(LEGACY_ROOT) {
+        return val.to_string();
+    }
+    let should_rewrite = root == Path::new(CANONICAL_ROOT) || {
+        #[cfg(not(miri))]
+        {
+            !Path::new(LEGACY_ROOT).exists() && root.exists()
+        }
+        #[cfg(miri)]
+        {
+            false
+        }
+    };
+    if !should_rewrite {
+        return val.to_string();
+    }
+
+    let root_str = root.to_string_lossy();
+    let trimmed = root_str.trim_end_matches('/');
+    if rest.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/{rest}")
+    }
+}
+
 impl StageRunner {
     pub fn new(config: WorkerConfig) -> Self {
         let sandbox_runner = WorkerSandboxRunner::new(config.node_id.clone(), config.arch.clone())
@@ -1566,10 +1625,12 @@ impl StageRunner {
             }
             self.apply_toolchain_env(&mut cmd_for_env, task);
             for (k, v) in &task.env_vars {
-                cmd_for_env.env(k, v);
+                let translated = translate_state_env_value(v, &self.config.workspace_dir);
+                cmd_for_env.env(k, translated);
             }
             for (k, v) in &inv.env_vars {
-                cmd_for_env.env(k, v);
+                let translated = translate_state_env_value(v, &self.config.workspace_dir);
+                cmd_for_env.env(k, translated);
             }
             if offline_isolated
                 && inv.tool_name.starts_with("cargo-")
@@ -4840,6 +4901,27 @@ mod multi_arch_toolchain_tests {
         } else {
             assert_eq!(res.exit_code, 0, "err={:?}", res.error_message);
         }
+    }
+
+    #[test]
+    fn test_translate_state_env_value_rewrites_legacy_root() {
+        let ws = Path::new("/var/lib/mu-ci-worker/workspace");
+        assert_eq!(
+            translate_state_env_value("/var/lib/action-runner/.cache", ws),
+            "/var/lib/mu-ci-worker/.cache"
+        );
+        assert_eq!(
+            translate_state_env_value("/var/lib/action-runner", ws),
+            "/var/lib/mu-ci-worker"
+        );
+        assert_eq!(
+            translate_state_env_value("/var/lib/action-runner-other/.cache", ws),
+            "/var/lib/action-runner-other/.cache"
+        );
+        assert_eq!(
+            translate_state_env_value("/usr/local/bin", ws),
+            "/usr/local/bin"
+        );
     }
 
     fn running_inside_confined_sandbox() -> bool {
