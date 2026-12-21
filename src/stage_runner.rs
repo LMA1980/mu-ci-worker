@@ -604,6 +604,45 @@ fn enforce_task_sandbox_from_env() -> bool {
     .unwrap_or(cfg!(target_os = "linux"))
 }
 
+fn resolve_executable_in_env(
+    program: &str,
+    env_overrides: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if program.contains('/') {
+        return program.to_string();
+    }
+    let path_var = env_overrides
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    program.to_string()
+}
+
+fn write_launch_request_file(
+    base_dir: &Path,
+    task_id: &str,
+    req: &mu_ci_isolation::SandboxLaunchRequest,
+) -> Result<PathBuf, std::io::Error> {
+    let safe_id = sanitize_path_segment(task_id);
+    let req_path = base_dir.join(format!("launch-{safe_id}-{}.json", std::process::id()));
+    let json = serde_json::to_vec(req)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&req_path, json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&req_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(req_path)
+}
+
 fn cgroup_enforcement_mode_from_env() -> CgroupEnforcementMode {
     let required = crate::config::first_non_empty_env(&[
         "MU_CI_WORKER_REQUIRE_CGROUP",
@@ -1485,6 +1524,8 @@ impl StageRunner {
             // 6. Direct execution: prepare std::process::Command via KernelSandbox + CgroupLease
             // Zero shell wrapper (-c)! Child pre_exec handles /proc/set_ai_thread, affinity,
             // namespaces, Landlock, seccomp-BPF, and cgroup attachment.
+            let sandbox_tmp_dir = crate::sandbox::provision_sandbox_tmp(stage_dir).ok();
+
             let mut std_cmd = std::process::Command::new(&argv[0]);
             if argv.len() > 1 {
                 std_cmd.args(&argv[1..]);
@@ -1498,82 +1539,6 @@ impl StageRunner {
 
             let enforce_sandbox =
                 enforce_task_sandbox_from_env() && !self.should_bypass_task_sandbox_for_unit_test();
-            let cgroup_lease = if enforce_sandbox {
-                match plan.backend {
-                    MuBackendKind::Kernel => {
-                        let cgroup_mode = cgroup_enforcement_mode_from_env();
-                        let kernel_sandbox = KernelSandbox::with_proc_ai_thread_path(
-                            &self.sandbox_runner.proc_ai_thread_path,
-                        );
-                        match kernel_sandbox.prepare_std_command(&mut std_cmd, &plan, cgroup_mode) {
-                            Ok(lease) => lease,
-                            Err(err) => {
-                                let (denied, msg) =
-                                    WorkerSandboxRunner::handle_security_violation(task, &err);
-                                let duration_secs =
-                                    (Utc::now() - start_time).num_seconds().max(0) as u64;
-                                return self
-                                    .finalize_stage_failure(
-                                        stage_dir,
-                                        &trace_session,
-                                        StageSpanOutcome::InfraFailure,
-                                        126,
-                                        duration_secs,
-                                        0,
-                                        msg,
-                                        Some(denied),
-                                        all_test_runs,
-                                        all_bench_runs,
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                    MuBackendKind::Hypervisor => {
-                        let hypervisor = mu_ci_isolation::HypervisorSandbox::new();
-                        if let Err(err) = hypervisor.validate_host_support(&effective) {
-                            let (denied, msg) =
-                                WorkerSandboxRunner::handle_security_violation(task, &err);
-                            let duration_secs =
-                                (Utc::now() - start_time).num_seconds().max(0) as u64;
-                            return self
-                                .finalize_stage_failure(
-                                    stage_dir,
-                                    &trace_session,
-                                    StageSpanOutcome::InfraFailure,
-                                    126,
-                                    duration_secs,
-                                    0,
-                                    msg,
-                                    Some(denied),
-                                    all_test_runs,
-                                    all_bench_runs,
-                                )
-                                .await;
-                        }
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            trace_session.record_sandbox_setup_ns(sandbox_step_start.elapsed().as_nanos() as u64);
-
-            let mut cmd = Command::from(std_cmd);
-
-            // Environment Setup
-            self.apply_stage_base_env(&mut cmd, task, inv, &trace_session, build_jobs);
-
-            self.apply_toolchain_env(&mut cmd, task);
-
-            for (k, v) in &task.env_vars {
-                cmd.env(k, v);
-            }
-            for (k, v) in &inv.env_vars {
-                cmd.env(k, v);
-            }
-
             let offline_isolated = enforce_sandbox
                 && cfg!(target_os = "linux")
                 && matches!(plan.backend, MuBackendKind::Kernel)
@@ -1581,17 +1546,36 @@ impl StageRunner {
                     effective.network_mode,
                     mu_ci_isolation::NetworkEgressMode::Offline
                 );
+            let launcher_bin = if enforce_sandbox
+                && cfg!(target_os = "linux")
+                && matches!(plan.backend, MuBackendKind::Kernel)
+            {
+                mu_ci_isolation::resolve_mu_sandbox_exec_bin()
+            } else {
+                None
+            };
+
+            let mut cmd_for_env = Command::new(&argv[0]);
+            self.apply_stage_base_env(&mut cmd_for_env, task, inv, &trace_session, build_jobs);
+            if let Some(ref tmp_dir) = sandbox_tmp_dir {
+                cmd_for_env.env("TMPDIR", tmp_dir);
+            }
+            self.apply_toolchain_env(&mut cmd_for_env, task);
+            for (k, v) in &task.env_vars {
+                cmd_for_env.env(k, v);
+            }
+            for (k, v) in &inv.env_vars {
+                cmd_for_env.env(k, v);
+            }
             if offline_isolated
                 && inv.tool_name.starts_with("cargo-")
                 && inv.tool_name != "cargo-fmt"
             {
-                cmd.env("CARGO_NET_OFFLINE", "true");
+                cmd_for_env.env("CARGO_NET_OFFLINE", "true");
             }
-            if let Err(sccache_err) = self.apply_sccache_env(&mut cmd, task, inv, offline_isolated)
+            if let Err(sccache_err) =
+                self.apply_sccache_env(&mut cmd_for_env, task, inv, offline_isolated)
             {
-                if let Some(mut lease) = cgroup_lease {
-                    let _ = lease.kill_and_cleanup();
-                }
                 error!(
                     job_id = %task.job_id,
                     stage_id = %task.stage_id,
@@ -1615,7 +1599,200 @@ impl StageRunner {
                     .await;
             }
 
-            match self
+            let mut launch_req_file: Option<PathBuf> = None;
+            let (cmd, cgroup_lease) = if let Some(bin) = launcher_bin {
+                let cgroup_mode = cgroup_enforcement_mode_from_env();
+                let lease = if let Some(ref limits) = plan.cgroup_limits {
+                    match mu_ci_isolation::CgroupV2Isolator::new().create_sandbox_cgroup(
+                        "proc",
+                        limits,
+                        cgroup_mode,
+                    ) {
+                        Ok(l) => Some(l),
+                        Err(err) => {
+                            let (denied, msg) =
+                                WorkerSandboxRunner::handle_security_violation(task, &err);
+                            let duration_secs =
+                                (Utc::now() - start_time).num_seconds().max(0) as u64;
+                            return self
+                                .finalize_stage_failure(
+                                    stage_dir,
+                                    &trace_session,
+                                    StageSpanOutcome::InfraFailure,
+                                    126,
+                                    duration_secs,
+                                    0,
+                                    msg,
+                                    Some(denied),
+                                    all_test_runs,
+                                    all_bench_runs,
+                                )
+                                .await;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let rlimit_nproc = lease
+                    .as_ref()
+                    .and_then(|l| l.rlimit_nproc_fallback())
+                    .map(|n| n as u32);
+                let mut req = match mu_ci_isolation::SandboxLaunchRequest::from_plan(
+                    &plan,
+                    self.sandbox_runner.proc_ai_thread_path.clone(),
+                    None,
+                    true,
+                    rlimit_nproc,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if let Some(mut l) = lease {
+                            let _ = l.kill_and_cleanup();
+                        }
+                        let (denied, msg) =
+                            WorkerSandboxRunner::handle_security_violation(task, &err);
+                        let duration_secs = (Utc::now() - start_time).num_seconds().max(0) as u64;
+                        return self
+                            .finalize_stage_failure(
+                                stage_dir,
+                                &trace_session,
+                                StageSpanOutcome::InfraFailure,
+                                126,
+                                duration_secs,
+                                0,
+                                msg,
+                                Some(denied),
+                                all_test_runs,
+                                all_bench_runs,
+                            )
+                            .await;
+                    }
+                };
+                req.working_dir = Some(task_wd.clone());
+                for (k, v_opt) in cmd_for_env.as_std().get_envs() {
+                    if let Some(v) = v_opt {
+                        req.env_overrides.insert(
+                            k.to_string_lossy().into_owned(),
+                            v.to_string_lossy().into_owned(),
+                        );
+                    }
+                }
+                if let Some(first) = req.argv.first_mut() {
+                    *first = resolve_executable_in_env(first, &req.env_overrides);
+                }
+
+                let req_base = sandbox_tmp_dir.as_deref().unwrap_or(stage_dir);
+                let req_path = match write_launch_request_file(req_base, &inv.task_id, &req) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(mut l) = lease {
+                            let _ = l.kill_and_cleanup();
+                        }
+                        let duration_secs = (Utc::now() - start_time).num_seconds().max(0) as u64;
+                        return self
+                            .finalize_stage_failure(
+                                stage_dir,
+                                &trace_session,
+                                StageSpanOutcome::InfraFailure,
+                                126,
+                                duration_secs,
+                                0,
+                                format!("failed to write mu-sandbox-exec launch request: {err}"),
+                                None,
+                                all_test_runs,
+                                all_bench_runs,
+                            )
+                            .await;
+                    }
+                };
+                launch_req_file = Some(req_path.clone());
+
+                let mut exec_std = std::process::Command::new(bin);
+                exec_std.arg("--request-file").arg(&req_path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    exec_std.process_group(0);
+                }
+                (Command::from(exec_std), lease)
+            } else {
+                let lease = if enforce_sandbox {
+                    match plan.backend {
+                        MuBackendKind::Kernel => {
+                            let cgroup_mode = cgroup_enforcement_mode_from_env();
+                            let kernel_sandbox = KernelSandbox::with_proc_ai_thread_path(
+                                &self.sandbox_runner.proc_ai_thread_path,
+                            );
+                            match kernel_sandbox.prepare_std_command(
+                                &mut std_cmd,
+                                &plan,
+                                cgroup_mode,
+                            ) {
+                                Ok(lease) => lease,
+                                Err(err) => {
+                                    let (denied, msg) =
+                                        WorkerSandboxRunner::handle_security_violation(task, &err);
+                                    let duration_secs =
+                                        (Utc::now() - start_time).num_seconds().max(0) as u64;
+                                    return self
+                                        .finalize_stage_failure(
+                                            stage_dir,
+                                            &trace_session,
+                                            StageSpanOutcome::InfraFailure,
+                                            126,
+                                            duration_secs,
+                                            0,
+                                            msg,
+                                            Some(denied),
+                                            all_test_runs,
+                                            all_bench_runs,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        MuBackendKind::Hypervisor => {
+                            let hypervisor = mu_ci_isolation::HypervisorSandbox::new();
+                            if let Err(err) = hypervisor.validate_host_support(&effective) {
+                                let (denied, msg) =
+                                    WorkerSandboxRunner::handle_security_violation(task, &err);
+                                let duration_secs =
+                                    (Utc::now() - start_time).num_seconds().max(0) as u64;
+                                return self
+                                    .finalize_stage_failure(
+                                        stage_dir,
+                                        &trace_session,
+                                        StageSpanOutcome::InfraFailure,
+                                        126,
+                                        duration_secs,
+                                        0,
+                                        msg,
+                                        Some(denied),
+                                        all_test_runs,
+                                        all_bench_runs,
+                                    )
+                                    .await;
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let mut cmd = Command::from(std_cmd);
+                for (k, v_opt) in cmd_for_env.as_std().get_envs() {
+                    if let Some(v) = v_opt {
+                        cmd.env(k, v);
+                    }
+                }
+                (cmd, lease)
+            };
+
+            trace_session.record_sandbox_setup_ns(sandbox_step_start.elapsed().as_nanos() as u64);
+
+            let exec_res = self
                 .execute_tool_process(
                     cmd,
                     cgroup_lease,
@@ -1631,8 +1808,11 @@ impl StageRunner {
                     &mut all_test_runs,
                     &mut all_bench_runs,
                 )
-                .await
-            {
+                .await;
+            if let Some(ref req_path) = launch_req_file {
+                let _ = std::fs::remove_file(req_path);
+            }
+            match exec_res {
                 Ok(pid) => {
                     last_pid = pid;
                 }

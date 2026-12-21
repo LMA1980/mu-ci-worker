@@ -9,7 +9,7 @@ repository = "https://github.com/LMA1980/mu-ci-worker"
 [dependencies]
 mu-ci-ipc = { git = "https://github.com/LMA1980/mu-ci-ipc.git", branch = "main" }
 mu-ci-tools = { git = "https://github.com/LMA1980/mu-ci-tools.git", branch = "main" }
-mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "24aa275ced3a3a3b85dd5824466de25b198041a6" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "3a29b483dcf5614b29e8b9b6f111f3e8c80d2f89" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "fs", "io-util", "signal", "net"] }

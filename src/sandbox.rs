@@ -24,6 +24,22 @@ use tracing::error;
 const LEGACY_STATE_ROOT: &str = "/var/lib/action-runner";
 const CANONICAL_STATE_ROOT: &str = "/var/lib/mu-ci-worker";
 
+/// Name of the workspace-local private temporary directory (`0700`) provisioned inside `stage_dir`
+/// so build scripts and proc-macros do not require execute permissions on host `/tmp`.
+pub const SANDBOX_TMP_DIR_NAME: &str = ".sandbox_tmp";
+
+/// Provision `<stage_dir>/.sandbox_tmp` with strict owner-only `0700` permissions on Unix.
+pub fn provision_sandbox_tmp(stage_dir: &Path) -> Result<PathBuf, std::io::Error> {
+    let dir = stage_dir.join(SANDBOX_TMP_DIR_NAME);
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 const RUNTIME_READ_PATHS: &[&str] = &[
     "/lib",
     "/lib64",
@@ -760,6 +776,16 @@ impl WorkerSandboxRunner {
         }
         if !task_config.deny_all_writes {
             push_unique_clean(&mut effective.write_paths, PathBuf::from("/dev/null"));
+            let sandbox_tmp = stage_dir.join(SANDBOX_TMP_DIR_NAME);
+            if path_matches_prefixes(&sandbox_tmp, &ceiling.allowed_write_prefixes) {
+                push_unique_clean(&mut effective.write_paths, sandbox_tmp.clone());
+                if !effective.exec_paths.is_empty()
+                    && (path_matches_prefixes(&sandbox_tmp, &ceiling.allowed_exec_prefixes)
+                        || path_matches_prefixes(stage_dir, &ceiling.allowed_write_prefixes))
+                {
+                    push_unique_clean(&mut effective.exec_paths, sandbox_tmp);
+                }
+            }
         }
 
         Ok(effective)
@@ -1450,5 +1476,49 @@ profiles:
             .evaluate_policy(&stage_dir, &unauthorized_spec)
             .expect_err("unauthorized read_path must still fail closed");
         assert!(matches!(err, IsolationError::SecurityGrantDenied { .. }));
+    }
+
+    #[test]
+    fn test_provision_sandbox_tmp_sets_0700_and_grants_write_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage_dir = dir.path().join("stage");
+        let tmp_dir = provision_sandbox_tmp(&stage_dir).expect("provision .sandbox_tmp");
+        assert_eq!(tmp_dir, stage_dir.join(".sandbox_tmp"));
+        assert!(tmp_dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // Grant ceiling covering temp dir
+        let ceiling_path = dir.path().join("ceiling.yml");
+        let ceiling_yaml = format!(
+            "node_id: worker-node\narch: x86_64\nallowed_backends:\n  - Kernel\nallowed_read_prefixes:\n  - /\nallowed_write_prefixes:\n  - {}\nallowed_exec_prefixes:\n  - /usr/bin\n  - {}\nallowed_egress_cidrs:\n  - 192.0.2.0/24\nmax_memlock_kb: 65536\nmax_cpu_cores: 4\nmax_memory_mb: 4096\nmax_pids: 256\n",
+            dir.path().display(),
+            dir.path().display(),
+        );
+        std::fs::write(&ceiling_path, ceiling_yaml).unwrap();
+        let runner = WorkerSandboxRunner::with_custom_paths(
+            "worker-node".into(),
+            "x86_64".into(),
+            ceiling_path,
+            dir.path().join("set_ai_thread"),
+        );
+        let spec = SandboxConstraintSpec {
+            profile_name: "default".into(),
+            backend: IpcBackendKind::Kernel,
+            read_paths: vec![],
+            write_paths: vec![],
+            exec_paths: vec![],
+            network_mode: IpcNetworkEgressMode::Offline,
+            memlock_limit_kb: 65536,
+            max_pids: 256,
+            require_set_ai_thread: false,
+        };
+        let eff = runner.evaluate_policy(&stage_dir, &spec).unwrap();
+        assert!(eff.write_paths.contains(&tmp_dir));
+        assert!(eff.exec_paths.contains(&tmp_dir));
     }
 }
