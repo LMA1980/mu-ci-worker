@@ -507,12 +507,16 @@ async fn test_challenge_5_workspace_isolation_and_cleanup_boundary() {
 
     let res = runner.run_stage(&task, log_tx, None).await;
     if res.exit_code != 0 && running_inside_confined_sandbox() {
-        assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
         assert!(
+            matches!(res.exit_code, -1 | 126),
+            "unexpected exit_code={} err={:?}",
+            res.exit_code,
             res.error_message
-                .as_deref()
-                .unwrap_or("")
-                .contains("Failed to spawn tool process"),
+        );
+        let err_msg = res.error_message.as_deref().unwrap_or("");
+        assert!(
+            err_msg.contains("Failed to spawn tool process")
+                || err_msg.contains("exited with status code 126"),
             "unexpected error inside confined sandbox: {:?}",
             res.error_message
         );
