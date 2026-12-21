@@ -1635,16 +1635,34 @@ profiles:
             Path::new("/var/lib/action-runner/.rustup"),
             Path::new("/var/lib/action-runner/.cargo/bin"),
         ] {
-            assert!(
-                !effective.read_paths.iter().any(|p| p == legacy),
-                "untranslated legacy read path remained: {legacy:?} in {:?}",
-                effective.read_paths
+            assert_eq!(
+                translate_state_path(legacy, Some(state_root.as_path()), &[PathBuf::from("/")],),
+                state_root.join(legacy.strip_prefix("/var/lib/action-runner").unwrap())
             );
             assert!(
                 !effective.exec_paths.iter().any(|p| p == legacy),
                 "untranslated legacy exec path remained: {legacy:?} in {:?}",
                 effective.exec_paths
             );
+        }
+        // Only assert legacy root is absent from read_paths when the host runner does not itself
+        // live under /var/lib/action-runner (evaluate_policy appends active $CARGO_HOME/$RUSTUP_HOME).
+        if std::env::var("RUSTUP_HOME")
+            .ok()
+            .as_deref()
+            .is_none_or(|v| !v.starts_with("/var/lib/action-runner"))
+        {
+            for legacy in [
+                Path::new("/var/lib/action-runner"),
+                Path::new("/var/lib/action-runner/.rustup"),
+                Path::new("/var/lib/action-runner/.cargo/bin"),
+            ] {
+                assert!(
+                    !effective.read_paths.iter().any(|p| p == legacy),
+                    "untranslated legacy read path remained: {legacy:?} in {:?}",
+                    effective.read_paths
+                );
+            }
         }
     }
 }

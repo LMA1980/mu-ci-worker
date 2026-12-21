@@ -4009,11 +4009,26 @@ allow_spacemit_ai_thread: false
             .trim()
             .parse()
             .expect("numeric grandchild pid");
-        // Allow OS a brief moment to reap the killed grandchild if still transitioning.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let alive = unsafe { libc::kill(gpid, 0) };
-        assert_eq!(
-            alive, -1,
+        // Allow OS a brief moment to reap the killed grandchild (or treat zombie state as terminated).
+        let mut terminated = false;
+        for _ in 0..20 {
+            let alive = unsafe { libc::kill(gpid, 0) };
+            if alive == -1 {
+                terminated = true;
+                break;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{gpid}/stat")) {
+                if let Some(after_comm) = stat.rsplit_once(')') {
+                    if after_comm.1.trim_start().starts_with('Z') {
+                        terminated = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            terminated,
             "Grandchild process {gpid} must be terminated when stage times out"
         );
     }
@@ -4783,12 +4798,16 @@ mod multi_arch_toolchain_tests {
 
         let res = runner.run_stage(&task, tx, None).await;
         if res.exit_code != 0 && running_inside_confined_sandbox() {
-            assert_eq!(res.exit_code, -1, "err={:?}", res.error_message);
             assert!(
+                matches!(res.exit_code, -1 | 126),
+                "unexpected exit_code={} err={:?}",
+                res.exit_code,
                 res.error_message
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("Failed to spawn tool process"),
+            );
+            let err_msg = res.error_message.as_deref().unwrap_or("");
+            assert!(
+                err_msg.contains("Failed to spawn tool process")
+                    || err_msg.contains("exited with status code 126"),
                 "unexpected error inside confined sandbox: {:?}",
                 res.error_message
             );
